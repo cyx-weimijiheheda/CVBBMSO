@@ -17,7 +17,7 @@ pwsh -File ./scripts/windows/build-candidate.ps1 `
 gh workflow run ci.yml --ref feat/client -f windows_candidate_origin=https://monitor.example.org
 ```
 
-当前链路生成供验收的候选包。生产发布由具备签名材料的一方对客户端和安装包签名，再使用实际监考地址完成部署验收。
+候选包用于验收。[GitHub Release](client-release.md) 自动发布通过安装检查的未签名 MSI。需要 Authenticode 签名的部署由具备签名材料的一方为客户端和安装包签名，并完成部署验收。
 
 ## 安装、启动和卸载
 

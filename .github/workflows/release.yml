@@ -6,21 +6,20 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  ci:
-    name: CI
-    uses: ./.github/workflows/ci.yml
-
-  release:
-    name: Create release
-    needs: ci
+  prepare:
+    name: Validate release inputs
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.inputs.outputs.version }}
+      origin: ${{ steps.inputs.outputs.origin }}
+      revision: ${{ steps.inputs.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,7 +40,191 @@ jobs:
             exit 1
           fi
 
-      - name: Create GitHub release
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - name: Check package version and monitoring origin
+        id: inputs
+        env:
+          MONITOR_ORIGIN: ${{ vars.CVBBMSO_SERVER_ORIGIN }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "cvbbmso-client").version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match client version $version"
+            exit 1
+          fi
+          if ! [[ "$MONITOR_ORIGIN" =~ ^https://[^/?#@[:space:]]+/?$ ]]; then
+            echo "::error::Set the CVBBMSO_SERVER_ORIGIN repository variable to an HTTPS origin."
+            exit 1
+          fi
+          revision=$(git rev-parse HEAD)
+          printf 'version=%s\norigin=%s\nrevision=%s\n' "$version" "$MONITOR_ORIGIN" "$revision" >> "$GITHUB_OUTPUT"
+
+  ci:
+    name: CI
+    needs: prepare
+    uses: ./.github/workflows/ci.yml
+
+  windows:
+    name: Build Windows x64 MSI
+    needs: [prepare, ci]
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64-installer
+      - name: Build the MSI
+        env:
+          MONITOR_ORIGIN: ${{ needs.prepare.outputs.origin }}
+        run: ./scripts/windows/build-candidate.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-release"
+      - name: Verify installation, imports and uninstall
+        run: ./scripts/windows/test-candidate-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-release"
+      - name: Write the MSI checksum
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $name = "CVBBMSO_${env:VERSION}_x64_en-US.msi"
+          $directory = Join-Path $env:RUNNER_TEMP 'cvbbmso-release'
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $directory $name)).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $directory "$name.sha256"), "$digest  $name`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-package-windows-x64
+          path: |
+            ${{ runner.temp }}/cvbbmso-release/*.msi
+            ${{ runner.temp }}/cvbbmso-release/*.msi.sha256
+          if-no-files-found: error
+          overwrite: true
+      - name: Store MSI diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-msi-logs
+          path: ${{ runner.temp }}/cvbbmso-release/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  macos:
+    name: Build macOS DMG (${{ matrix.target }})
+    needs: [prepare, ci]
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Sign, notarize and verify the DMG
+        shell: bash
+        env:
+          CVBBMSO_SERVER_ORIGIN: ${{ needs.prepare.outputs.origin }}
+          CVBBMSO_MACOS_TEAM_ID: ${{ vars.CVBBMSO_MACOS_TEAM_ID }}
+          CVBBMSO_MACOS_SIGN_IDENTITY: ${{ vars.CVBBMSO_MACOS_SIGN_IDENTITY }}
+          CVBBMSO_MACOS_NOTARY_PROFILE: cvbbmso-release
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          : "${CVBBMSO_MACOS_TEAM_ID:?Set the Apple Team ID.}"
+          : "${CVBBMSO_MACOS_SIGN_IDENTITY:?Set the Developer ID Application identity.}"
+          : "${APPLE_CERTIFICATE_BASE64:?Set the Developer ID certificate and private key.}"
+          : "${APPLE_CERTIFICATE_PASSWORD:?Set the certificate password.}"
+          : "${APPLE_API_KEY_BASE64:?Set the App Store Connect API private key.}"
+          : "${APPLE_API_KEY_ID:?Set the App Store Connect API key ID.}"
+          : "${APPLE_API_ISSUER:?Set the App Store Connect API issuer ID.}"
+
+          umask 077
+          certificate="$RUNNER_TEMP/cvbbmso-signing.p12"
+          api_key="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          keychain="$RUNNER_TEMP/cvbbmso-signing.keychain-db"
+          trap '/usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true; /bin/rm -f -- "$certificate" "$api_key"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | /usr/bin/base64 -D > "$certificate"
+          printf '%s' "$APPLE_API_KEY_BASE64" | /usr/bin/base64 -D > "$api_key"
+          password=$(/usr/bin/openssl rand -hex 32)
+          echo "::add-mask::$password"
+          /usr/bin/security create-keychain -p "$password" "$keychain"
+          /usr/bin/security set-keychain-settings -lut 3600 "$keychain"
+          /usr/bin/security unlock-keychain -p "$password" "$keychain"
+          /usr/bin/security import "$certificate" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          /usr/bin/security list-keychains -d user -s "$keychain"
+          /usr/bin/security default-keychain -d user -s "$keychain"
+          /usr/bin/security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          /usr/bin/xcrun notarytool store-credentials "$CVBBMSO_MACOS_NOTARY_PROFILE" \
+            --keychain "$keychain" --key "$api_key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER"
+          /bin/rm -f -- "$certificate" "$api_key"
+          unset APPLE_CERTIFICATE_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER
+
+          ./deploy/macos-egress/build-dmg.sh release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-package-macos-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/*.dmg
+            target/${{ matrix.target }}/release/*.dmg.sha256
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, windows, macos]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: release-package-*
+          merge-multiple: true
+      - name: Verify and publish release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_REVISION: ${{ needs.prepare.outputs.revision }}
+        working-directory: release-assets
+        run: |
+          packages=(
+            "CVBBMSO_${VERSION}_x64_en-US.msi"
+            "CVBBMSO-$VERSION-aarch64-apple-darwin-${SOURCE_REVISION:0:12}.dmg"
+            "CVBBMSO-$VERSION-x86_64-apple-darwin-${SOURCE_REVISION:0:12}.dmg"
+          )
+          assets=()
+          for package in "${packages[@]}"; do
+            sha256sum --strict --check "$package.sha256"
+            assets+=("$package" "$package.sha256")
+          done
+
+          if is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft'); then
+            if [[ "$is_draft" != true ]]; then
+              echo "::error::Release $GITHUB_REF_NAME has already been published."
+              exit 1
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME"
+          fi
+          gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false
