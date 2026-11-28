@@ -494,6 +494,7 @@ element("event-newer").addEventListener("click", () => loadEventPage(eventState.
 element("event-older").addEventListener("click", () => loadEventPage([...eventState.cursors, eventState.next]));
 for (const button of document.querySelectorAll("[data-view]")) {
   button.addEventListener("click", () => {
+    if (button.dataset.view === view) return;
     selectView(button.dataset.view);
     if (view === "evidence") loadEvidence();
   });

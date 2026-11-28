@@ -5,9 +5,9 @@ use cvbbmso_protocol::{
     admin::{EventSort, IncidentSource},
 };
 use sea_orm::{
-    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
-    sea_query::{Expr, OnConflict, Query},
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, QueryTrait, Set,
+    sea_query::{Expr, ExprTrait, OnConflict, Query},
 };
 use serde::{Serialize, Serializer};
 use time::OffsetDateTime;
@@ -696,15 +696,7 @@ async fn events(
                             .one(tx)
                             .await?
                             .ok_or(DomainError::InvalidInput)?;
-                        query.filter(
-                            Condition::any()
-                                .add(Column::ReceivedAt.lt(received_at.clone()))
-                                .add(
-                                    Condition::all()
-                                        .add(Column::ReceivedAt.eq(received_at))
-                                        .add(Column::Seq.lt(before)),
-                                ),
-                        )
+                        query.filter(received_before(received_at, before))
                     } else {
                         query
                     };
@@ -747,6 +739,13 @@ async fn events(
             snapshot,
         },
     })
+}
+
+fn received_before(received_at: String, seq: i64) -> Expr {
+    use event::Column;
+
+    Expr::tuple([Expr::col(Column::ReceivedAt), Expr::col(Column::Seq)])
+        .lt(Expr::tuple([Expr::val(received_at), Expr::val(seq)]))
 }
 
 impl TryFrom<incident::Model> for IncidentRecord {
@@ -829,3 +828,6 @@ async fn recording(tx: &DatabaseTransaction, key: &StudentKey) -> Result<AdminOu
         .ok_or(DomainError::NotFound)?;
     Ok(AdminOutput::Recording(summary))
 }
+
+#[cfg(test)]
+mod tests;
