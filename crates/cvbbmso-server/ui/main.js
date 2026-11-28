@@ -11,7 +11,14 @@ const errorMessages = {
   CONFLICT: "考试状态已变化，当前操作无法执行。",
   STORAGE_BUSY: "服务端正在处理其他写入，请稍后重试。",
   BODY_TOO_LARGE: "导入内容过大，请分批操作。",
+  ROSTER_FILE_UNREADABLE: "无法读取名单，请检查 Excel 文件或 CSV 编码和格式。",
+  ROSTER_FILE_HEADER: "首行须包含一个「学号」列。",
+  ROSTER_FILE_NUMBER: "学号须为 1–20 位数字。Excel 中超过 15 位或带前导零的学号请存为文本。",
+  ROSTER_FILE_EMPTY: "文件中没有可导入的学号。",
+  ROSTER_FILE_TOO_MANY: "名单超过 10,000 条，请拆分后导入。",
+  ROSTER_FILE_FORMAT: "请选择 .xlsx 或 .csv 文件。",
 };
+const rosterForms = ["import-form", "roster-file-form"];
 let session = null;
 let selection = null;
 let evidenceRequest = null;
@@ -41,7 +48,7 @@ function resetSession() {
   evidenceRequest = null;
   element("login-form").reset();
   element("create-form").reset();
-  element("import-form").reset();
+  for (const id of rosterForms) element(id).reset();
   element("exam-select").replaceChildren();
   element("exam-summary").textContent = "请选择一场考试";
   element("refresh-dashboard").disabled = false;
@@ -55,13 +62,13 @@ function resetSession() {
   notice();
 }
 
-async function request(path, { method = "GET", data, allowMissing = false } = {}) {
+async function request(path, { method = "GET", data, file, allowMissing = false } = {}) {
   const active = session;
   if (!active) throw new DOMException("Session ended", "AbortError");
   const headers = { Authorization: `Bearer ${active.token}` };
   if (data !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(`/api/admin${path}`, {
-    method, headers, body: data === undefined ? undefined : JSON.stringify(data),
+    method, headers, body: data === undefined ? file : JSON.stringify(data),
     cache: "no-store", credentials: "omit", redirect: "error", signal: active.controller.signal,
   });
   active.controller.signal.throwIfAborted();
@@ -75,7 +82,11 @@ async function request(path, { method = "GET", data, allowMissing = false } = {}
   const result = await response.json().catch(() => null);
   active.controller.signal.throwIfAborted();
   if (!response.ok) {
-    const error = new Error(errorMessages[result?.code] ?? `请求失败（HTTP ${response.status}）。`);
+    const message = errorMessages[result?.code] ?? `请求失败（HTTP ${response.status}）。`;
+    const location = result?.sheet
+      ? `工作表「${result.sheet}」第 ${result.row} 行`
+      : `CSV 第 ${result?.row} 条记录（含表头）`;
+    const error = new Error(result?.row ? `${location}。 ${message}` : message);
     error.code = result?.code;
     throw error;
   }
@@ -101,6 +112,7 @@ function showExams(exams, preferred) {
 function chooseExam() {
   const id = element("exam-select").value;
   selection = id ? { id, pending: false, rendered: "" } : null;
+  element("roster-file-form").reset();
   element("exam-summary").textContent = id ? "正在加载考试…" : "暂无考试，可在下方创建";
   element("poll-status").textContent = "每 5 秒刷新";
   element("student-select").value = "";
@@ -224,7 +236,10 @@ function renderRoster(rows, exam, studentEnrollments = []) {
   }
   element("enrollments").replaceChildren(...(enrollments.length ? enrollments : [node("li", "暂无报名名单")]));
   element("student-rows").replaceChildren(...tableRows);
-  element("import-form").querySelector("button").disabled = !exam;
+  for (const id of rosterForms) {
+    const form = element(id);
+    form.querySelector("button").disabled = !exam || form.hasAttribute("aria-busy");
+  }
   picker.replaceChildren(...options);
   if (options.some((item) => item.value === previousStudent)) picker.value = previousStudent;
 }
@@ -319,13 +334,15 @@ function handleForm(id, action) {
     const button = form.querySelector("button");
     if (button.disabled) return;
     button.disabled = true;
+    form.setAttribute("aria-busy", "true");
     try {
       notice();
       await action(new FormData(form), form);
     } catch (error) {
       report(error);
     } finally {
-      button.disabled = id === "import-form" && !selection;
+      form.removeAttribute("aria-busy");
+      button.disabled = rosterForms.includes(id) && !selection;
     }
   });
 }
@@ -380,6 +397,21 @@ handleForm("import-form", async (fields, form) => {
   if (current !== selection) return;
   form.reset();
   notice(`已添加 ${result.count} 人，重复报名已跳过。`);
+  await refreshRoster(true);
+});
+
+handleForm("roster-file-form", async (fields, form) => {
+  const current = selection;
+  if (!current) return;
+  const file = fields.get("roster");
+  const format = /\.(xlsx|csv)$/i.exec(file.name)?.[1].toLowerCase();
+  if (!format) throw new Error(errorMessages.ROSTER_FILE_FORMAT);
+  const result = await request(`/exams/${current.id}/student-enrollments/import/${format}`, {
+    method: "POST", file,
+  });
+  if (current !== selection) return;
+  form.reset();
+  notice(`已从文件添加 ${result.count} 人，重复报名已跳过。`);
   await refreshRoster(true);
 });
 
