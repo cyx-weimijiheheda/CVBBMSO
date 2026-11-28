@@ -283,7 +283,8 @@ impl Admission {
         self.state.subscribe()
     }
 
-    pub(super) fn begin_exit(&self, app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    fn begin_exit(&self, app: &AppHandle) {
         self.set(app, Status::Exiting, |status| status != Status::Exiting);
     }
 
@@ -292,8 +293,14 @@ impl Admission {
         self.status() == Status::Authorizing
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn request_exit(&self, app: &AppHandle) -> bool {
+        #[cfg(windows)]
+        {
+            self.set(app, Status::Exiting, |status| status != Status::Exiting);
+            true
+        }
+
+        #[cfg(target_os = "macos")]
         self.set(app, Status::Exiting, |status| status != Status::Authorizing)
     }
 

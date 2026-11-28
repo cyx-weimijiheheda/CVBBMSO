@@ -31,7 +31,7 @@ mod recovery;
 const STATUS_EVENT: &str = "cvbbmso-status";
 const COOKIE_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ExamCommandError {
     PreflightBlocked,
@@ -118,16 +118,22 @@ pub(super) fn get_exam_status(sessions: State<'_, ExamSession>) -> Option<Client
 pub(super) async fn close_exam(
     sessions: State<'_, ExamSession>,
 ) -> Result<Closed, ExamCommandError> {
-    let (reply, result) = oneshot::channel();
-    sessions
-        .requests
-        .send(Request::Close(reply))
-        .await
-        .map_err(|_| ExamCommandError::SessionClosed)?;
-    result
-        .await
-        .map_err(|_| ExamCommandError::SessionClosed)??;
+    sessions.request(Request::Close).await?;
     Ok(Closed { closed: true })
+}
+
+#[tauri::command]
+pub(super) async fn confirm_exit(app: AppHandle) -> Result<(), ExamCommandError> {
+    let sessions = app.state::<ExamSession>();
+    let exit = *sessions.exit.borrow();
+    match exit {
+        Exit::Running | Exit::Requested(_) => sessions.request(Request::Exit).await,
+        Exit::AwaitingConfirmation(code) => {
+            app.exit(code);
+            Ok(())
+        }
+        Exit::Drained(_) => Ok(()),
+    }
 }
 
 type Reply = oneshot::Sender<Result<(), ExamCommandError>>;
@@ -135,6 +141,7 @@ type Reply = oneshot::Sender<Result<(), ExamCommandError>>;
 enum Request {
     Open(Uuid, Reply),
     Close(Reply),
+    Exit(Reply),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,8 +160,16 @@ pub(super) struct ExamSession {
 }
 
 impl ExamSession {
-    pub(super) fn can_close(&self) -> bool {
-        !reporting_pending(self.snapshot.borrow().as_ref())
+    async fn request(
+        &self,
+        request: impl FnOnce(Reply) -> Request,
+    ) -> Result<(), ExamCommandError> {
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .send(request(reply))
+            .await
+            .map_err(|_| ExamCommandError::SessionClosed)?;
+        result.await.map_err(|_| ExamCommandError::SessionClosed)?
     }
 
     pub(super) fn launch(app: &AppHandle) {
@@ -202,7 +217,7 @@ pub(super) fn handle_exit(app: &AppHandle, event: &RunEvent) {
             Exit::Running => {
                 api.prevent_exit();
                 #[cfg(target_os = "macos")]
-                if !app.state::<Admission>().request_exit(app) {
+                if app.state::<Admission>().is_authorizing() {
                     return;
                 }
                 sessions
@@ -281,12 +296,6 @@ struct Active {
     handle: ExamHandle,
     updates: watch::Receiver<ClientView>,
     inbox: Option<NoticeInbox>,
-}
-
-impl Active {
-    fn reporting_pending(&self) -> bool {
-        reporting_pending(Some(&self.updates.borrow()))
-    }
 }
 
 #[derive(Clone)]
@@ -401,7 +410,7 @@ async fn run(
     let admission = app.state::<Admission>();
     let mut admission_updates = admission.subscribe();
     let mut guard_close_failed = false;
-    loop {
+    let (code, result) = loop {
         if admission.is_ready() && opening.is_none() && active.is_none() && recovery.is_none() {
             recovery = Some(recovery::Worker::start(app.clone(), instance_id));
         }
@@ -411,26 +420,12 @@ async fn run(
                 active.inbox.as_mut().map(|inbox| (&active.handle, inbox)),
             )
         });
-        tokio::select! {
+        let exit_request = tokio::select! {
             biased;
-            _ = exit.changed() => {
-                let requested = *exit.borrow();
-                if let Exit::Requested(code) = requested {
-                    if code == 0 && (opening.is_some() || active.as_ref().is_some_and(Active::reporting_pending)) {
-                        sessions.exit.send_replace(Exit::Running);
-                        let _ = app.emit_to(EventTarget::webview(UI), "confirm-exit", ());
-                        continue;
-                    }
-                    admission.begin_exit(&app);
-                    recovery::stop(&mut recovery).await;
-                    let result = clear(&sessions, &mut opening, &mut active, &snapshot).await;
-                    let cleanup = admission.shutdown().await;
-                    let failed = result.is_err() || cleanup.is_err() || guard_close_failed;
-                    let exit_code = if failed && code == 0 { 1 } else { code };
-                    finish_exit(&app, exit_code, cleanup).await;
-                    return;
-                }
-            }
+            _ = exit.changed() => match *exit.borrow_and_update() {
+                Exit::Requested(code) => Some((code, None)),
+                _ => None,
+            },
             _ = admission_updates.changed() => {
                 let status = *admission_updates.borrow_and_update();
                 if status != Status::Ready {
@@ -440,13 +435,16 @@ async fn run(
                     guard_close_failed |= clear(&sessions, &mut opening, &mut active, &snapshot)
                         .await.is_err();
                 }
+                None
             }
             request = requests.recv() => match request {
                 Some(Request::Open(_, reply)) if !admission.is_ready() => {
                     let _ = reply.send(Err(ExamCommandError::AdmissionUnavailable));
+                    None
                 }
                 Some(Request::Open(_, reply)) if opening.is_some() || active.is_some() => {
                     let _ = reply.send(Err(ExamCommandError::SessionBusy));
+                    None
                 }
                 Some(Request::Open(exam_id, reply)) => {
                     recovery::stop(&mut recovery).await;
@@ -454,13 +452,14 @@ async fn run(
                         task: tokio::spawn(connect(app.clone(), exam_id, instance_id)),
                         reply,
                     });
-                }
-                Some(Request::Close(reply)) if opening.is_some() || active.as_ref().is_some_and(Active::reporting_pending) => {
-                    let _ = reply.send(Err(ExamCommandError::ReportingPending));
+                    None
                 }
                 Some(Request::Close(reply)) => {
-                    let _ = reply.send(clear(&sessions, &mut opening, &mut active, &snapshot).await);
+                    let result = try_close(&sessions, opening.is_some(), &mut active, &snapshot).await;
+                    let _ = reply.send(result);
+                    None
                 }
+                Some(Request::Exit(reply)) => Some((0, Some(reply))),
                 None => {
                     recovery::stop(&mut recovery).await;
                     let _ = clear(&sessions, &mut opening, &mut active, &snapshot).await;
@@ -486,6 +485,7 @@ async fn run(
                     });
                     let _ = reply.send(result);
                 }
+                None
             }
             view = next_view(view_updates) => {
                 if view.state.execution == ExecutionState::Finished
@@ -495,14 +495,68 @@ async fn run(
                     active.inbox = None;
                 }
                 publish(&app, &snapshot, view);
+                None
             }
-            () = forward_notice(delivery) => {}
+            () = forward_notice(delivery) => None,
+        };
+        let Some((code, reply)) = exit_request else {
+            continue;
+        };
+        let result = if code == 0 {
+            try_close(&sessions, opening.is_some(), &mut active, &snapshot).await
+        } else {
+            Ok(())
+        };
+        let denied = match result {
+            Err(ExamCommandError::ReportingPending) => Some(ExamCommandError::ReportingPending),
+            _ if !admission.request_exit(&app) => Some(ExamCommandError::AdmissionUnavailable),
+            _ => None,
+        };
+        if let Some(error) = denied {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error));
+            } else {
+                sessions.exit.send_replace(Exit::Running);
+                if matches!(error, ExamCommandError::ReportingPending) {
+                    let _ = app.emit_to(EventTarget::webview(UI), "confirm-exit", error);
+                }
+            }
+            continue;
         }
-    }
+        if let Some(reply) = reply {
+            sessions.exit.send_replace(Exit::Requested(code));
+            let _ = reply.send(Ok(()));
+        }
+        break (code, result);
+    };
+    recovery::stop(&mut recovery).await;
+    let forced = clear(&sessions, &mut opening, &mut active, &snapshot).await;
+    let cleanup = admission.shutdown().await;
+    let failed = result.is_err() || forced.is_err() || cleanup.is_err() || guard_close_failed;
+    let exit_code = if failed && code == 0 { 1 } else { code };
+    finish_exit(&app, exit_code, cleanup).await;
 }
 
-fn reporting_pending(view: Option<&ClientView>) -> bool {
-    view.is_some_and(|view| view.state.execution != ExecutionState::Finished)
+async fn try_close(
+    sessions: &ExamSession,
+    opening: bool,
+    active: &mut Option<Active>,
+    snapshot: &watch::Sender<Option<ClientView>>,
+) -> Result<(), ExamCommandError> {
+    if opening {
+        return Err(ExamCommandError::ReportingPending);
+    }
+    let result = match active.as_ref() {
+        Some(active) => active.handle.try_shutdown().await,
+        None => return Ok(()),
+    };
+    if matches!(result, Err(ExamError::ReportingPending)) {
+        return Err(ExamCommandError::ReportingPending);
+    }
+    sessions.notices.send_replace(None);
+    snapshot.send_replace(None);
+    active.take();
+    result.map_err(|_| ExamCommandError::ShutdownFailed)
 }
 
 async fn joining(opening: &mut Option<Opening>) -> Result<ConnectedExam, ExamCommandError> {

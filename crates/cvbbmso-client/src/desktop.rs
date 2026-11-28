@@ -162,7 +162,7 @@ fn builder() -> tauri::Builder<Wry> {
             exam::open_exam,
             exam::get_exam_status,
             exam::close_exam,
-            confirm_exit,
+            exam::confirm_exit,
         ])
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
@@ -189,19 +189,6 @@ fn builder() -> tauri::Builder<Wry> {
                 }
             }
         })
-}
-
-#[tauri::command]
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "Tauri injects the application handle by value"
-)]
-fn confirm_exit(app: AppHandle) -> Result<(), exam::ExamCommandError> {
-    if !app.state::<exam::ExamSession>().can_close() {
-        return Err(exam::ExamCommandError::ReportingPending);
-    }
-    app.exit(0);
-    Ok(())
 }
 
 fn build_ui(app: &AppHandle) -> tauri::Result<WebviewWindow> {

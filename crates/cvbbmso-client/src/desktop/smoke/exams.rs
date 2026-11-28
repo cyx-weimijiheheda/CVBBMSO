@@ -22,7 +22,10 @@ use cvbbmso_protocol::{
     RecordingPolicy, ServerMessage, error_code,
 };
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use tokio::sync::{Notify, watch};
+use tokio::{
+    sync::{Notify, watch},
+    time::sleep,
+};
 
 use super::{
     AppHandle, DEADLINE, EXAM_TITLE, Emitter, Error, EventTarget, ExamPhase, HeaderMap,
@@ -319,12 +322,12 @@ async fn probe_value(ui: &WebviewWindow) -> Result<Value, Error> {
     evaluate(ui, "window.examProbe").await
 }
 
-fn sync() -> ServerMessage {
+fn sync(start_in: time::Duration) -> ServerMessage {
     let server_time = OffsetDateTime::from_unix_timestamp(1_797_729_600).unwrap();
     ServerMessage::Sync {
         server_time,
         phase: ExamPhase::Scheduled,
-        start_at: server_time + time::Duration::minutes(5),
+        start_at: server_time + start_in,
         end_at: server_time + time::Duration::hours(1),
         recording_policy: RecordingPolicy::new(30, 15).unwrap(),
         ack_event_through: 0,
@@ -379,7 +382,10 @@ pub(super) async fn exercise(
     ui.eval("document.querySelector('.open-exam').click()")?;
     let first = connection(&mut fixture.incoming, FIRST).await?;
     assert_eq!(first.hello, initial_hello);
-    first.outgoing.send(sync()).await?;
+    first
+        .outgoing
+        .send(sync(time::Duration::minutes(5)))
+        .await?;
     wait_for(
         ui,
         "document.querySelector('#current-exam-status').textContent.includes('已连接监考服务') && [...document.querySelectorAll('.open-exam:disabled')].map(button => button.textContent).join(',') === '已进入,进入考试'",
@@ -395,11 +401,12 @@ pub(super) async fn exercise(
         .await?,
         EXAM_TITLE
     );
-    let mut first = recover_exam(ui, &oj, first, &mut fixture, foreign, hits, decisions).await?;
-    let previous = check_status_updates(ui, &mut first).await?;
+    let first = recover_exam(ui, &oj, first, &mut fixture, foreign, hits, decisions).await?;
+    let previous = check_sanitized_error(ui, &first).await?;
+    assert_eq!(previous["state"]["execution"], "ready");
 
     ui.eval("document.querySelector('#close-exam').click()")?;
-    wait_for(ui, "document.querySelector('#current-exam').hidden && [...document.querySelectorAll('.open-exam:enabled')].every(button => button.textContent === '进入考试') && document.querySelectorAll('.open-exam:enabled').length === 2", "the closed exam UI restoring the entry buttons").await?;
+    wait_for(ui, "document.querySelector('#current-exam').hidden && [...document.querySelectorAll('.open-exam:enabled')].every(button => button.textContent === '进入考试') && document.querySelectorAll('.open-exam:enabled').length === 2", "leaving a ready exam restoring the entry buttons before start").await?;
     timeout(DEADLINE, first.closed).await??;
     probe(
         ui,
@@ -428,7 +435,19 @@ pub(super) async fn exercise(
     let mut second = connection(&mut fixture.incoming, SECOND).await?;
     assert_eq!(second.hello.device_id, first.hello.device_id);
     assert_eq!(second.hello.instance_id, first.hello.instance_id);
-    second.outgoing.send(sync()).await?;
+    if case == super::Case::GuardLoss {
+        second
+            .outgoing
+            .send(sync(time::Duration::minutes(5)))
+            .await?;
+    } else {
+        ui.close()?;
+        wait_for(ui, "document.querySelector('#exit-confirmation').open && !document.querySelector('#confirm-exit').disabled", "an exit confirmation open before the exam starts").await?;
+        second
+            .outgoing
+            .send(sync(time::Duration::seconds(1)))
+            .await?;
+    }
     assert_eq!(
         probe_value(ui).await?,
         json!({"value": {"connected": true}})
@@ -441,13 +460,36 @@ pub(super) async fn exercise(
     .await?;
     app.emit_to(EventTarget::webview(UI), "cvbbmso-status", previous)?;
     wait_for(ui, "window.examEvents.at(-1)?.last_error_code === 'INTERNAL_ERROR' && document.querySelector('#current-exam-title').textContent === 'Second fixture exam'", "the new exam ignoring a queued status event").await?;
-    if case != super::Case::GuardLoss {
-        check_status_updates(ui, &mut second).await?;
+    if case == super::Case::GuardLoss {
+        return Ok(second.closed);
     }
+    check_start_boundary(app, ui).await?;
+    check_status_updates(ui, &mut second).await?;
+
+    ui.eval("document.querySelector('#close-exam').click()")?;
+    wait_for(
+        ui,
+        "document.querySelector('#current-exam').hidden",
+        "leaving the acknowledged exam",
+    )
+    .await?;
+    timeout(DEADLINE, second.closed).await??;
+    ui.eval("document.querySelector('.open-exam').click()")?;
+    let final_session = connection(&mut fixture.incoming, FIRST).await?;
+    final_session
+        .outgoing
+        .send(sync(time::Duration::minutes(5)))
+        .await?;
+    wait_for(
+        ui,
+        "document.querySelector('#current-exam-status').textContent.includes('等待开始')",
+        "a ready exam for the final application exit",
+    )
+    .await?;
     println!(
-        "Exam fixture verified initial sync, enrollment failure, concurrent opens, commands, directed status, close, and reopening."
+        "Exam fixture verified initial sync, enrollment, status, reopening, and the scheduled exit boundary."
     );
-    Ok(second.closed)
+    Ok(final_session.closed)
 }
 
 async fn recover_exam(
@@ -497,7 +539,10 @@ async fn recover_exam(
     let mut reconnected = connection(&mut fixture.incoming, FIRST).await?;
     assert_eq!(reconnected.candidate, Candidate::Renewed);
     assert_eq!(reconnected.hello, first.hello);
-    reconnected.outgoing.send(sync()).await?;
+    reconnected
+        .outgoing
+        .send(sync(time::Duration::minutes(5)))
+        .await?;
     wait_for(ui, "document.querySelector('#current-exam-status').textContent.includes('已连接监考服务') && document.querySelector('#open').textContent === '打开 Accoding' && document.querySelector('#exam-alert').hidden", "the renewed original account completing sync and clearing its warning").await?;
     for expected in expected_denials {
         let detail = timeout(DEADLINE, reconnected.denials.recv()).await?;
@@ -601,7 +646,7 @@ async fn check_pending_open(
     Ok(first_attempt.hello)
 }
 
-async fn check_status_updates(ui: &WebviewWindow, first: &mut Connection) -> Result<Value, Error> {
+async fn check_sanitized_error(ui: &WebviewWindow, first: &Connection) -> Result<Value, Error> {
     first
         .outgoing
         .send(ServerMessage::Error {
@@ -614,7 +659,42 @@ async fn check_status_updates(ui: &WebviewWindow, first: &mut Connection) -> Res
     let previous = probe_value(ui).await?["value"].clone();
     assert_eq!(previous["last_error_code"], error_code::INTERNAL_ERROR);
     assert_eq!(evaluate(ui, "!JSON.stringify(window.examEvents).includes('synthetic-v2') && !document.body.innerText.includes('synthetic-v2')").await?, true);
+    Ok(previous)
+}
 
+async fn check_start_boundary(app: &AppHandle, ui: &WebviewWindow) -> Result<(), Error> {
+    // Sync was displayed after the server clock was anchored. No start command
+    // has arrived, so execution is still Ready once the one-second gap passes.
+    sleep(std::time::Duration::from_secs(1)).await;
+    ui.eval("document.querySelector('#confirm-exit').click()")?;
+    wait_for(ui, "document.querySelector('#exit-confirmation').open && !document.querySelector('#exit-error').hidden && document.querySelector('#current-exam-status').textContent.includes('等待开始')", "the already-open confirmation refusing exit after the scheduled start").await?;
+    ui.eval("document.querySelector('#exit-confirmation button').click()")?;
+    wait_for(
+        ui,
+        "!document.querySelector('#exit-confirmation').open",
+        "dismissed confirmation before the native exit request",
+    )
+    .await?;
+    probe(ui, "window.__TAURI__.core.invoke('close_exam')")?;
+    assert_eq!(
+        probe_value(ui).await?,
+        json!({"error": "reporting_pending"})
+    );
+    app.exit(0);
+    wait_for(ui, "document.querySelector('#exit-confirmation').open && !document.querySelector('#exit-error').hidden", "the native application exit refusing to leave the started exam").await?;
+    probe(
+        ui,
+        "window.__TAURI__.core.invoke('admission_status', { retry: false })",
+    )?;
+    assert_eq!(
+        probe_value(ui).await?,
+        json!({"value": {"status": "ready"}})
+    );
+    ui.eval("document.querySelector('#exit-confirmation button').click()")?;
+    Ok(())
+}
+
+async fn check_status_updates(ui: &WebviewWindow, first: &mut Connection) -> Result<(), Error> {
     let command_id = Uuid::from_u128(0x30);
     first
         .outgoing
@@ -639,7 +719,7 @@ async fn check_status_updates(ui: &WebviewWindow, first: &mut Connection) -> Res
         .send(ServerMessage::CommandAck { command_id })
         .await?;
     wait_for(ui, "document.querySelector('#current-exam-status').textContent.includes('考试已结束') && document.querySelector('#current-exam-status').textContent.includes('录像收尾失败') && document.querySelector('#exam-session-feedback').textContent === '' && !document.querySelector('#close-exam').disabled", "final ACK updating the visible finish status and releasing the close restriction").await?;
-    Ok(previous)
+    Ok(())
 }
 
 async fn check_pending_close(ui: &WebviewWindow) -> Result<(), Error> {
