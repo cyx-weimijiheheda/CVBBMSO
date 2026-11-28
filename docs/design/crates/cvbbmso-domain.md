@@ -175,6 +175,8 @@ impl AdminService {
 
 `ExamService::connect` 验证报名资格，并在相同 `(exam_id, oj_user_id)` 上恢复既有状态。服务端根据 `hello.state` 决定是否生成命令。`hello` 上报 `finished` 时，服务端核对已持久化的完成状态和对应的 `end_exam` 终态回执。
 
+`list_for_verified` 和 `check_verified_enrollment` 使用已验证账号只读查询报名。Hub 收到 `hello` 时使用 `BatchWrite::ConnectVerified`，在同一个写入保存点内重查学号、绑定内部 ID 并启动或恢复运行记录。撤销先完成时，入场返回 `NotEnrolled`。入场先完成时，按学号撤销返回 `Conflict`，绑定后的撤销复用按 ID 的断开流程。重新导入同一学号时沿用原绑定。
+
 `connect` 记录异常的条件：
 
 - `hello.instance_id` 与上次不同，且上次状态为 `recording` 或 `finalizing` 时，写入 `process_restarted`。
@@ -209,7 +211,7 @@ pub enum AdminOperation {
     StudentsStatus { exam_id: Uuid },
     StudentsShow { exam_id: Uuid, oj_user_id: i64 },
     EventsList { exam_id: Uuid, oj_user_id: i64 },
-    EventsPage { exam_id: Uuid, oj_user_id: i64, before: Option<i64>, snapshot: Option<i64> },
+    EventsPage { exam_id: Uuid, oj_user_id: i64, before: Option<i64>, snapshot: Option<i64>, sort: cvbbmso_protocol::admin::EventSort },
     IncidentsList {
         exam_id: Uuid,
         oj_user_id: Option<i64>,
@@ -274,7 +276,7 @@ pub struct IncidentRecord {
 
 `actor` 由调用方提供：控制面板使用 `control_panel`，CLI 设计默认使用当前操作系统用户名。审计记录包含整数 `audit_id`、`actor`、序列化的操作类型与参数，以及 `occurred_at`；创建考试的审计包含生成的 `exam_id`。`AdminOperation` 的输入先经过域层校验：`start_at < end_at`，`RecordingPolicy` 参数大于零，`oj_user_id` 为正整数，批量导入去重。报名只能在 `now < start_at` 时撤销，时间检查与删除在同一事务内完成。错误以 `DomainError` 返回，由 server 或 CLI 映射为对外错误。
 
-`EventsList` 保留序号升序的全量读取。HTTP 面板使用 `EventsPage`，按序号降序从数据库取最多 20 条，返回 `AdminOutput::EventPage { items, next_before, snapshot }`。事件表追加写入，SQLite 整数主键 `write_id` 按入库顺序递增；原考试、考生、事件序号组合仍唯一。首屏在同一读事务中取最大入库 ID 和事件页，后续页面同时使用入库 ID 快照上界和事件序号排他上界，避免乱序到达改变翻页边界。
+`EventsList` 保留序号升序的全量读取。HTTP 面板使用 `EventsPage`，从数据库按接收时间与序号倒序、或仅按序号倒序取最多 20 条，返回 `AdminOutput::EventPage { items, next_before, snapshot }`。事件表追加写入，SQLite 整数主键 `write_id` 按入库顺序递增；原考试、考生、事件序号组合仍唯一。首屏在同一读事务中取最大入库 ID 和事件页。后续页面使用入库 ID 快照和前一页末条事件的排序键；接收时间相同时以事件序号打破并列。
 
 `RecordingsShow` 在录像状态为 `complete` 时从 `recording_finalized` 事件读取 `RecordingSummary`。尚未 finalize、finalize 失败或没有摘要事件时返回 `NotFound`。已单独上报的分片明细可通过事件查询读取。
 
@@ -286,6 +288,8 @@ pub struct IncidentRecord {
 | --- | --- |
 | 考试记录 | `exam_id`、标题、固定起止时间、录像策略 |
 | 报名关系 | `(exam_id, oj_user_id)` 是否允许参加 |
+| 学号名单 | `(exam_id, student_number)` 记录报名状态及首次入场时绑定的内部 ID |
+| 考生显示资料 | 按已验证的 Accoding ID 保存最近取得的昵称和校园登录名对应的学号，供管理端显示证据 |
 | 考生运行状态 | 当前设备/进程、连接状态、执行状态、最后心跳、事件确认位置 |
 | 指令记录 | 客户端实际回报的开始/结束命令终态、唯一 `command_id` 和对应失败码 |
 | 可靠事件 | 客户端上报的 `seq`、事件内容和接收时间 |

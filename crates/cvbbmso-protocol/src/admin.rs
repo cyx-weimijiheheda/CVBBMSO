@@ -44,6 +44,35 @@ pub struct ImportParticipants {
     pub oj_user_ids: Vec<String>,
 }
 
+/// Request to enroll students by their school student numbers.
+#[derive(Debug, Deserialize)]
+pub struct ImportStudentEnrollments {
+    /// Student numbers as decimal strings, including any leading zeros.
+    pub student_numbers: Vec<String>,
+}
+
+/// A school roster invitation and its verified account binding.
+#[derive(Debug, Serialize)]
+pub struct StudentEnrollment {
+    /// Decimal school student number.
+    pub student_number: String,
+    /// Decimal Accoding user ID, or null before the student enters.
+    pub oj_user_id: Option<String>,
+    /// Whether the invitation is active.
+    pub enrolled: bool,
+}
+
+/// Staff-only display metadata for a student with evidence in an exam.
+#[derive(Debug, Serialize)]
+pub struct StudentIdentity {
+    /// Decimal Accoding user ID used to join with evidence records.
+    pub oj_user_id: String,
+    /// Decimal school student number, if known.
+    pub student_number: Option<String>,
+    /// The account display name supplied by Accoding, if known.
+    pub nickname: Option<String>,
+}
+
 /// Result of importing participants.
 #[derive(Debug, Serialize)]
 pub struct ImportedParticipants {
@@ -125,13 +154,27 @@ pub struct Event {
 /// Selects the latest events or an older page.
 #[derive(Debug, Deserialize)]
 pub struct EventPageQuery {
-    /// Optional exclusive upper bound on the event sequence.
+    /// Sequence of the last event on the previous page.
     pub before: Option<i64>,
     /// Write watermark from the same page as the sequence cursor.
     pub snapshot: Option<i64>,
+    /// Ordering, defaulting to most recently received first.
+    #[serde(default)]
+    pub sort: EventSort,
 }
 
-/// A page of reliable events, newest sequence first.
+/// Supported sort orders for reliable events.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventSort {
+    /// Receive time descending, then sequence descending.
+    #[default]
+    ReceivedAt,
+    /// Sequence descending.
+    Sequence,
+}
+
+/// A page of reliable events in the requested order.
 #[derive(Debug, Serialize)]
 pub struct EventPage {
     /// Up to 20 events.

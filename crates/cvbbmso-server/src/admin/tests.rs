@@ -6,8 +6,8 @@ use axum::{
 };
 use cvbbmso_domain::{DisconnectReason, ExamService};
 use cvbbmso_protocol::{
-    ClientHello, ClientIncident, ClientMessage, ClientState, ExamEvent, ExecutionState,
-    IncidentCode, Platform, RecordingState,
+    AccodingUser, ClientHello, ClientIncident, ClientMessage, ClientState, ExamEvent,
+    ExecutionState, IncidentCode, Platform, RecordingState,
 };
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -38,11 +38,15 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_clock(now).await
+    }
+
+    async fn with_clock(clock: impl Fn() -> OffsetDateTime + Send + Sync + 'static) -> Self {
         let files = tempfile::tempdir().unwrap();
         let path = files.path().join("admin.sqlite");
         let sqlite_path = path.to_string_lossy().replace('\\', "/");
         let exam = Arc::new(
-            ExamService::open_with_clock(&format!("sqlite://{sqlite_path}?mode=rwc"), now)
+            ExamService::open_with_clock(&format!("sqlite://{sqlite_path}?mode=rwc"), clock)
                 .await
                 .unwrap(),
         );
@@ -166,7 +170,9 @@ async fn admin_routes_require_bearer_before_reading_or_mutating() {
             .contains("frame-ancestors 'none'")
     );
     let html = to_bytes(page.into_body(), 16_384).await.unwrap();
-    assert!(!String::from_utf8_lossy(&html).contains(TEST_ADMIN_TOKEN));
+    let html = String::from_utf8_lossy(&html);
+    assert!(html.contains("id=\"refresh-dashboard\""));
+    assert!(!html.contains(TEST_ADMIN_TOKEN));
 }
 
 #[tokio::test]
@@ -185,6 +191,116 @@ async fn trailing_slash_redirects_to_the_dashboard() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(response.headers()[header::LOCATION], "/admin");
+}
+
+#[tokio::test]
+async fn school_roster_import_deduplicates_and_preserves_leading_zeros() {
+    let fixture = Fixture::new().await;
+    let exam_id = fixture.create().await;
+    let path = format!("/exams/{exam_id}/student-enrollments");
+    assert_eq!(
+        fixture
+            .request(
+                Method::POST,
+                &path,
+                Some(json!({"student_numbers": ["0007", "7", "0007"]}))
+            )
+            .await,
+        (StatusCode::OK, json!({"count": 2}))
+    );
+    assert_eq!(
+        fixture
+            .request(
+                Method::POST,
+                &path,
+                Some(json!({"student_numbers": ["0007"]}))
+            )
+            .await,
+        (StatusCode::OK, json!({"count": 0}))
+    );
+    for bad in [
+        json!([17]),
+        json!(["17@buaa.edu.cn"]),
+        json!(["１２"]),
+        json!([]),
+    ] {
+        let (status, _) = fixture
+            .request(Method::POST, &path, Some(json!({"student_numbers": bad})))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        fixture.request(Method::GET, &path, None).await,
+        (
+            StatusCode::OK,
+            json!([
+                {"student_number":"0007","oj_user_id":null,"enrolled":true},
+                {"student_number":"7","oj_user_id":null,"enrolled":true}
+            ])
+        )
+    );
+    assert_eq!(
+        fixture
+            .request(Method::DELETE, &format!("{path}/0007"), None)
+            .await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    let (_, roster) = fixture.request(Method::GET, &path, None).await;
+    assert_eq!(roster[0]["enrolled"], false);
+    assert_eq!(roster[1]["enrolled"], true);
+}
+
+#[tokio::test]
+async fn labels_historical_evidence_only_on_the_authenticated_identity_route() {
+    let fixture = Fixture::new().await;
+    let exam_id = fixture.create().await;
+    let base = format!("/exams/{exam_id}");
+    let identities = format!("{base}/student-identities");
+    let id = LARGE_ID.to_string();
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            &format!("{base}/participants"),
+            Some(json!({"oj_user_ids": [id]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture.connect(exam_id, LARGE_ID).await;
+    let (status, _) = fixture
+        .request(Method::DELETE, &format!("{base}/participants/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        fixture.request(Method::GET, &identities, None).await,
+        (
+            StatusCode::OK,
+            json!([{"oj_user_id": id, "student_number": null, "nickname": null}])
+        )
+    );
+    let user = AccodingUser::new(LARGE_ID, "0007@buaa.edu.cn".into(), " 示例考生 ".into()).unwrap();
+    fixture
+        .exam
+        .remember_verified_profile(&user, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.request(Method::GET, &identities, None).await,
+        (
+            StatusCode::OK,
+            json!([{"oj_user_id": id, "student_number": "0007", "nickname": "示例考生"}])
+        )
+    );
+    let anonymous = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/admin{identities}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -410,11 +526,93 @@ async fn event_pages_hide_late_arrivals_until_a_new_snapshot() {
 }
 
 fn assert_event_order(page: &Value, expected: std::ops::RangeInclusive<i64>) {
-    let sequences: Vec<_> = page["items"]
+    assert_eq!(event_sequences(page), expected.rev().collect::<Vec<_>>());
+}
+
+fn event_sequences(page: &Value) -> Vec<i64> {
+    page["items"]
         .as_array()
         .unwrap()
         .iter()
         .map(|event| event["seq"].as_str().unwrap().parse::<i64>().unwrap())
-        .collect();
-    assert_eq!(sequences, expected.rev().collect::<Vec<_>>());
+        .collect()
+}
+
+#[tokio::test]
+async fn receive_time_order_pages_across_timestamp_ties_and_late_sequences() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let advanced = Arc::new(AtomicBool::new(false));
+    let clock = Arc::clone(&advanced);
+    let fixture = Fixture::with_clock(move || {
+        now() + time::Duration::seconds(i64::from(clock.load(Ordering::Relaxed)))
+    })
+    .await;
+    let exam_id = fixture.create().await;
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/exams/{exam_id}/participants"),
+            Some(json!({"oj_user_ids": ["12"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture.connect(exam_id, 12).await;
+    let append = |seq| {
+        fixture.exam.receive(
+            exam_id,
+            12,
+            ClientMessage::Event {
+                seq,
+                event: ExamEvent::Incident(ClientIncident {
+                    code: IncidentCode::NavigationDenied,
+                    occurred_at: now(),
+                    detail: None,
+                }),
+            },
+        )
+    };
+    for seq in 2..=22 {
+        append(seq).await.unwrap();
+    }
+    advanced.store(true, Ordering::Relaxed);
+    append(1).await.unwrap();
+
+    let path = format!("/exams/{exam_id}/students/12/events");
+    let (status, latest) = fixture.request(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected = vec![1];
+    expected.extend((4..=22).rev());
+    assert_eq!(event_sequences(&latest), expected);
+    assert_eq!(latest["next_before"], "4");
+    let snapshot = latest["snapshot"].as_str().unwrap();
+    let (status, older) = fixture
+        .request(
+            Method::GET,
+            &format!("{path}?before=4&snapshot={snapshot}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(event_sequences(&older), [3, 2]);
+    assert!(older["next_before"].is_null());
+
+    let (status, sequence) = fixture
+        .request(Method::GET, &format!("{path}?sort=sequence"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_order(&sequence, 3..=22);
+    let (status, sequence_older) = fixture
+        .request(
+            Method::GET,
+            &format!("{path}?sort=sequence&before=3&snapshot={snapshot}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_order(&sequence_older, 1..=2);
+    let (status, _) = fixture
+        .request(Method::GET, &format!("{path}?sort=unsupported"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

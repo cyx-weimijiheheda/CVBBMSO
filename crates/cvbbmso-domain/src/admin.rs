@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 
 use cvbbmso_protocol::{
     ExamEvent, ExamSummary, ExecutionState, RecordingPolicy, RecordingState, RecordingSummary,
-    admin::IncidentSource,
+    admin::{EventSort, IncidentSource},
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, QueryTrait, Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
     sea_query::{Expr, OnConflict, Query},
 };
 use serde::{Serialize, Serializer};
@@ -17,7 +17,7 @@ use crate::{
     DisconnectReason, DomainError, Service,
     db::{self, Runtime, StudentKey},
     entity::{audit as stored_audit, enrollment, event, exam, incident, runtime},
-    events as stored_events, exam as exam_service,
+    events as stored_events, exam as exam_service, student_profiles, student_registration,
 };
 
 const EVENT_PAGE_SIZE: usize = 20;
@@ -73,6 +73,30 @@ pub enum AdminOperation {
         /// The ID of the exam.
         exam_id: Uuid,
     },
+    /// Imports school student numbers and restores revoked invitations.
+    StudentEnrollmentsImport {
+        /// The ID of the exam.
+        exam_id: Uuid,
+        /// Student numbers as decimal strings.
+        student_numbers: Vec<String>,
+    },
+    /// Revokes an invitation that has not yet been bound to an Accoding user.
+    StudentEnrollmentRemove {
+        /// The ID of the exam.
+        exam_id: Uuid,
+        /// The student number to revoke.
+        student_number: String,
+    },
+    /// Lists the school registrations and their binding state.
+    StudentEnrollmentsList {
+        /// The ID of the exam.
+        exam_id: Uuid,
+    },
+    /// Lists display identities for students with recorded activity in an exam.
+    StudentIdentitiesList {
+        /// The ID of the exam.
+        exam_id: Uuid,
+    },
     /// Lists runtime records, including those from removed enrollments.
     StudentsStatus {
         /// The ID of the exam.
@@ -92,16 +116,18 @@ pub enum AdminOperation {
         /// The participant's Accoding user ID.
         oj_user_id: i64,
     },
-    /// Reads the latest page or a page strictly before a sequence.
+    /// Reads the first page or continues an ordered event snapshot.
     EventsPage {
         /// The ID of the exam.
         exam_id: Uuid,
         /// The participant's Accoding user ID.
         oj_user_id: i64,
-        /// Optional exclusive upper bound on event sequence.
+        /// Sequence of the last event on the previous page.
         before: Option<i64>,
         /// Optional write ID watermark captured on the first page.
         snapshot: Option<i64>,
+        /// Ordering within the snapshot.
+        sort: EventSort,
     },
     /// Lists incidents using optional student, kind and inclusive time filters.
     IncidentsList {
@@ -159,13 +185,17 @@ pub enum AdminOutput {
     },
     /// Current exam enrollments.
     Participants(Vec<ParticipantRecord>),
+    /// School student numbers and their verified Accoding IDs, if bound.
+    StudentEnrollments(Vec<student_registration::StudentEnrollment>),
+    /// Display identities used to label exam evidence.
+    StudentIdentities(Vec<student_profiles::StudentIdentity>),
     /// All known runtimes for the exam.
     Students(Vec<StudentRuntime>),
     /// A student's current persisted runtime.
     Student(StudentRuntime),
     /// A student's persisted reliable events.
     Events(Vec<EventRecord>),
-    /// A bounded page of events in descending sequence order.
+    /// A bounded page of events in the requested order.
     EventPage {
         /// The events in this page.
         items: Vec<EventRecord>,
@@ -273,6 +303,8 @@ impl AdminService {
                 | AdminOperation::ParticipantsAdd { .. }
                 | AdminOperation::ParticipantsRemove { .. }
                 | AdminOperation::ParticipantsImport { .. }
+                | AdminOperation::StudentEnrollmentsImport { .. }
+                | AdminOperation::StudentEnrollmentRemove { .. }
         ) {
             db::write(&self.0.writer, |tx| {
                 let service = self.0.clone();
@@ -346,6 +378,7 @@ pub(crate) async fn mutate(
             if deleted.rows_affected == 0 {
                 return Err(DomainError::NotFound);
             }
+            student_registration::revoke_bound(tx, &key).await?;
             if let Some(runtime) = Runtime::find(tx, &key).await? {
                 exam_service::disconnect_with_last_seen(
                     tx,
@@ -364,6 +397,25 @@ pub(crate) async fn mutate(
         } => AdminOutput::ParticipantsImported {
             count: import_participants(tx, exam_id, oj_user_ids).await?,
         },
+        AdminOperation::StudentEnrollmentsImport {
+            exam_id,
+            ref student_numbers,
+        } => AdminOutput::ParticipantsImported {
+            count: student_registration::import(tx, exam_id, student_numbers).await?,
+        },
+        AdminOperation::StudentEnrollmentRemove {
+            exam_id,
+            ref student_number,
+        } => {
+            let exam_id = exam_id.to_string();
+            let exam = db::exam(tx, &exam_id).await?;
+            now = service.now();
+            if now >= db::parse_time(&exam.start_at)? {
+                return Err(DomainError::Conflict);
+            }
+            student_registration::revoke_pending(tx, exam_id, student_number).await?;
+            AdminOutput::ParticipantRemoved
+        }
         _ => return Err(DomainError::InvalidInput),
     };
     audit(tx, actor, op, &output, now).await?;
@@ -464,6 +516,12 @@ async fn query(
             })
         }
         AdminOperation::ParticipantsList { exam_id } => participants(tx, exam_id).await,
+        AdminOperation::StudentEnrollmentsList { exam_id } => Ok(AdminOutput::StudentEnrollments(
+            student_registration::list(tx, exam_id).await?,
+        )),
+        AdminOperation::StudentIdentitiesList { exam_id } => Ok(AdminOutput::StudentIdentities(
+            student_profiles::list(tx, exam_id).await?,
+        )),
         AdminOperation::StudentsStatus { exam_id } => students(tx, exam_id).await,
         AdminOperation::StudentsShow {
             exam_id,
@@ -485,6 +543,7 @@ async fn query(
             oj_user_id,
             before,
             snapshot,
+            sort,
         } => {
             if before.is_some() != snapshot.is_some()
                 || before.is_some_and(|seq| seq <= 0)
@@ -493,7 +552,16 @@ async fn query(
                 return Err(DomainError::InvalidInput);
             }
             let key = StudentKey::new(exam_id, oj_user_id)?;
-            events(tx, &key, EventOrder::Page { before, snapshot }).await
+            events(
+                tx,
+                &key,
+                EventOrder::Page {
+                    before,
+                    snapshot,
+                    sort,
+                },
+            )
+            .await
         }
         AdminOperation::IncidentsList {
             exam_id,
@@ -581,6 +649,7 @@ enum EventOrder {
     Page {
         before: Option<i64>,
         snapshot: Option<i64>,
+        sort: EventSort,
     },
 }
 
@@ -589,13 +658,19 @@ async fn events(
     key: &StudentKey,
     order: EventOrder,
 ) -> Result<AdminOutput, DomainError> {
+    use event::Column;
+
     Runtime::get(tx, key).await?;
     let query = event::Entity::find()
         .filter(event::Column::ExamId.eq(key.exam.as_str()))
         .filter(event::Column::OjUserId.eq(key.user));
     let (query, snapshot) = match order {
         EventOrder::Ascending => (query.order_by_asc(event::Column::Seq), None),
-        EventOrder::Page { before, snapshot } => {
+        EventOrder::Page {
+            before,
+            snapshot,
+            sort,
+        } => {
             let snapshot = match snapshot {
                 Some(snapshot) => snapshot,
                 None => event::Entity::find()
@@ -608,11 +683,38 @@ async fn events(
                     .await?
                     .unwrap_or_default(),
             };
+            let query = query.filter(Column::WriteId.lte(snapshot));
+            let query = match sort {
+                EventSort::ReceivedAt => {
+                    let query = if let Some(before) = before {
+                        let received_at = query
+                            .clone()
+                            .select_only()
+                            .column(Column::ReceivedAt)
+                            .filter(Column::Seq.eq(before))
+                            .into_tuple::<String>()
+                            .one(tx)
+                            .await?
+                            .ok_or(DomainError::InvalidInput)?;
+                        query.filter(
+                            Condition::any()
+                                .add(Column::ReceivedAt.lt(received_at.clone()))
+                                .add(
+                                    Condition::all()
+                                        .add(Column::ReceivedAt.eq(received_at))
+                                        .add(Column::Seq.lt(before)),
+                                ),
+                        )
+                    } else {
+                        query
+                    };
+                    query.order_by_desc(Column::ReceivedAt)
+                }
+                EventSort::Sequence => {
+                    query.apply_if(before, |query, before| query.filter(Column::Seq.lt(before)))
+                }
+            };
             let query = query
-                .filter(event::Column::WriteId.lte(snapshot))
-                .apply_if(before, |query, before| {
-                    query.filter(event::Column::Seq.lt(before))
-                })
                 .order_by_desc(event::Column::Seq)
                 .limit(EVENT_PAGE_SIZE as u64 + 1);
             (query, Some(snapshot))

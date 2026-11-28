@@ -10,7 +10,11 @@ impl MigrationTrait for Migration {
     }
 
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        rebuild(manager, "write_id INTEGER PRIMARY KEY,", "UNIQUE").await
+        rebuild(manager, "write_id INTEGER PRIMARY KEY,", "UNIQUE").await?;
+        manager.get_connection().execute_unprepared(
+            "CREATE INDEX idx_events_received_at ON events (exam_id, oj_user_id, received_at DESC, seq DESC)",
+        ).await?;
+        Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
