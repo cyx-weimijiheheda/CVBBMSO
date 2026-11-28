@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicI64, Ordering},
+    time::Duration,
+};
 
 use axum::extract::ws::Message;
 use cvbbmso_protocol::{ClientIncident, ClientMessage, ExamEvent, IncidentCode};
@@ -255,6 +258,197 @@ async fn connect_test_student(
             .await
     );
     (connection, frames_rx, close_rx, admitted_rx)
+}
+
+async fn open_test_storage_at(now: OffsetDateTime) -> (Arc<ExamService>, Arc<AtomicI64>) {
+    let clock = Arc::new(AtomicI64::new(now.unix_timestamp()));
+    let injected_clock = Arc::clone(&clock);
+    let exam = ExamService::open_with_clock("sqlite::memory:", move || {
+        OffsetDateTime::from_unix_timestamp(injected_clock.load(Ordering::Relaxed)).unwrap()
+    })
+    .await
+    .unwrap();
+    (Arc::new(exam), clock)
+}
+
+#[tokio::test]
+async fn admission_refreshes_sync_and_leaves_phase_transitions_to_scheduler() {
+    use cvbbmso_protocol::{ExamPhase, RecordingState};
+
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    let end = start + Duration::from_secs(3600);
+    let ready = ClientState {
+        execution: ExecutionState::Ready,
+        recording: RecordingState::Idle,
+    };
+    let recording = ClientState {
+        execution: ExecutionState::Recording,
+        recording: RecordingState::Capturing,
+    };
+
+    for (observed, published, state, expected_phase, expected_command) in [
+        (
+            start - Duration::from_secs(1),
+            start,
+            ready,
+            ExamPhase::Running,
+            Some((CommandName::StartExam, start)),
+        ),
+        (start, end, ready, ExamPhase::Ended, None),
+        (
+            start,
+            end,
+            recording,
+            ExamPhase::Ended,
+            Some((CommandName::EndExam, end)),
+        ),
+    ] {
+        let (exam, clock) = open_test_storage_at(observed).await;
+        let student = StudentKey {
+            exam_id: setup_test_exam(&exam, 1, start).await,
+            oj_user_id: 1,
+        };
+        let (hub, mut manager) = Manager::new(Arc::clone(&exam), Duration::from_secs(25));
+        let (_, mut frames, _close, admitted) = connect_test_student(&hub, student).await;
+        let mut request = manager.requests.recv().await.unwrap();
+        let Request::Connect { hello, .. } = &mut request else {
+            panic!("expected an admission request");
+        };
+        hello.state = state;
+        manager.handle_request(request);
+        manager.pump_writer();
+        let completion = manager.completions.recv().await.unwrap();
+
+        // Keep the committed admission and any pending scheduler result from the old phase.
+        let stale_candidates = exam.due_command_candidates().await.unwrap();
+        assert_eq!(
+            stale_candidates.len(),
+            usize::from(state == ready && observed == start)
+        );
+        clock.store(published.unix_timestamp(), Ordering::Relaxed);
+        manager.handle_batch_completion(completion);
+        admitted.await.unwrap();
+
+        let ServerMessage::Sync {
+            server_time, phase, ..
+        } = frames.try_recv().unwrap()
+        else {
+            panic!("expected sync as the first frame");
+        };
+        assert_eq!((server_time, phase), (published, expected_phase));
+        let stored = exam
+            .admin()
+            .execute(
+                "staff".into(),
+                AdminOperation::StudentsShow {
+                    exam_id: student.exam_id,
+                    oj_user_id: student.oj_user_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            stored,
+            AdminOutput::Student(row) if row.last_seen_at == Some(observed)
+        ));
+
+        assert_eq!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        manager.handle_scheduled_commands(stale_candidates);
+        assert_eq!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        manager.handle_scheduled_commands(exam.due_command_candidates().await.unwrap());
+        if let Some((expected_name, expected_at)) = expected_command {
+            assert!(matches!(
+                frames.try_recv().unwrap(),
+                ServerMessage::Command { name, effective_at, .. }
+                    if (name, effective_at) == (expected_name, expected_at)
+            ));
+        }
+        manager.handle_scheduled_commands(exam.due_command_candidates().await.unwrap());
+        assert_eq!(frames.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+}
+
+#[tokio::test]
+async fn socket_end_keeps_the_observation_time_while_the_hub_mailbox_is_full() {
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    for reason in [DisconnectReason::Closed, DisconnectReason::HeartbeatTimeout] {
+        let (exam, clock) = open_test_storage_at(start - Duration::from_secs(1)).await;
+        let student = StudentKey {
+            exam_id: setup_test_exam(&exam, 1, start).await,
+            oj_user_id: 1,
+        };
+        let (mut hub, mut manager) = Manager::new(Arc::clone(&exam), Duration::from_secs(25));
+        (hub.requests, manager.requests) = mpsc::channel(1);
+        let (connection, _frames, _close, admitted) = connect_test_student(&hub, student).await;
+        let request = manager.requests.recv().await.unwrap();
+        manager.handle_request(request);
+        manager.pump_writer();
+        let completion = manager.completions.recv().await.unwrap();
+        manager.handle_batch_completion(completion);
+        admitted.await.unwrap();
+
+        let current = manager
+            .students
+            .get_mut(&student)
+            .unwrap()
+            .current
+            .as_mut()
+            .unwrap();
+        current.deadline = Instant::now();
+
+        // The socket observes the disconnect before start; the mailbox opens after start.
+        assert!(hub.requests.try_send(Request::ScheduleTick).is_ok());
+        let end = hub.end(connection, reason, None);
+        tokio::pin!(end);
+        tokio::select! {
+            biased;
+            () = &mut end => panic!("the Hub mailbox should still be full"),
+            () = std::future::ready(()) => {}
+        }
+        clock.store(start.unix_timestamp(), Ordering::Relaxed);
+        assert!(matches!(
+            manager.requests.recv().await,
+            Some(Request::ScheduleTick)
+        ));
+        end.await;
+
+        let request = manager.requests.recv().await.unwrap();
+        manager.handle_request(request);
+        manager.pump_writer();
+        let completion = manager.completions.recv().await.unwrap();
+        manager.handle_batch_completion(completion);
+
+        let stored = exam
+            .admin()
+            .execute(
+                "staff".into(),
+                AdminOperation::StudentsShow {
+                    exam_id: student.exam_id,
+                    oj_user_id: student.oj_user_id,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(stored, AdminOutput::Student(row) if !row.connected));
+        let recorded = exam
+            .admin()
+            .execute(
+                "staff".into(),
+                AdminOperation::IncidentsList {
+                    exam_id: student.exam_id,
+                    oj_user_id: Some(student.oj_user_id),
+                    kind: None,
+                    since: None,
+                    until: None,
+                },
+            )
+            .await
+            .unwrap();
+        let AdminOutput::Incidents(rows) = recorded else {
+            panic!("expected incidents");
+        };
+        assert!(rows.is_empty(), "{reason:?}: {rows:?}");
+    }
 }
 
 #[tokio::test]

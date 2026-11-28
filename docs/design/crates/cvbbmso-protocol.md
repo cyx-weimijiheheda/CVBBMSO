@@ -292,5 +292,5 @@ pub enum ServerMessage {
 - `command_id` 标识一次具体命令下发；每个命令 ID 唯一。服务端按 `hello.state` 与 `phase` 生成新命令；客户端记录处理结果并回复终态。
 - 考试开始与结束均以 `command` 为触发源；`sync.phase` 用于状态对齐及决定应生成什么命令。`status` 用于状态对齐；结束由 `command_result` 与 `CommandAck` 完成。
 - `end_exam` 得出成功或失败结果后，客户端先按序发送本场尚未送达的可靠事件，再在同一连接发送 `command_result`。成功时发送 `recording_finalized`，服务端确认摘要及截至该事件的序号均已连续落库。分片数和合并哈希均相同的摘要可重报，任一字段不同按 `PROTOCOL_ERROR` 处理。
-- 服务端在同一事务归档收到的终态并将执行状态置为 `finished`，提交后才回复 `CommandAck`。客户端等待 ACK 后关闭连接。连接在 `finished` 之前关闭、心跳超时或被替换时按连接丢失处理。
+- 服务端在同一事务归档收到的终态并将执行状态置为 `finished`，提交后才回复 `CommandAck`。客户端等待 ACK 后关闭连接。服务端在 `start_at` 及之后观察到尚未 `finished` 的连接关闭、心跳超时或被替换时才记 `connection_lost`。重连时，只有尚未恢复的失联才记 `connection_restored`。
 - 客户端与服务端同版本部署，协议在两端同步升级。

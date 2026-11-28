@@ -10,7 +10,7 @@ use cvbbmso_domain::{
     ExamService, HeartbeatUpdate, ScheduledCommand,
 };
 use cvbbmso_protocol::{
-    ClientHello, ClientMessage, ClientState, CommandName, CommandStatus, ExecutionState,
+    ClientHello, ClientMessage, ClientState, CommandName, CommandStatus, ExamPhase, ExecutionState,
     ServerMessage, error_code,
 };
 use time::OffsetDateTime;
@@ -117,6 +117,7 @@ enum Request {
         connection: Connection,
         reason: DisconnectReason,
         error: Option<SocketError>,
+        observed_at: OffsetDateTime,
     },
     #[allow(dead_code)] // Coordinated admin entry point for upcoming admin HTTP/UDS endpoints.
     Admin {
@@ -255,12 +256,15 @@ impl Hub {
         reason: DisconnectReason,
         error: Option<SocketError>,
     ) {
+        // The connection can end before there is space in the Hub mailbox.
+        let observed_at = self.exam.now();
         let _ = self
             .requests
             .send(Request::End {
                 connection,
                 reason,
                 error,
+                observed_at,
             })
             .await;
     }
@@ -344,6 +348,39 @@ struct Current {
     exam_times: Option<(OffsetDateTime, OffsetDateTime)>,
     start: Option<Command>,
     end: Option<Command>,
+}
+
+fn exam_phase_at(
+    start_at: OffsetDateTime,
+    end_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> ExamPhase {
+    if now < start_at {
+        ExamPhase::Scheduled
+    } else if now < end_at {
+        ExamPhase::Running
+    } else {
+        ExamPhase::Ended
+    }
+}
+
+fn command_matches_phase(command: &ServerMessage, phase: ExamPhase) -> bool {
+    matches!(
+        (command, phase),
+        (
+            ServerMessage::Command {
+                name: CommandName::StartExam,
+                ..
+            },
+            ExamPhase::Running
+        ) | (
+            ServerMessage::Command {
+                name: CommandName::EndExam,
+                ..
+            },
+            ExamPhase::Ended
+        )
+    )
 }
 
 struct Command {
@@ -793,7 +830,8 @@ impl Manager {
                 connection,
                 reason,
                 error,
-            } => self.begin_end(connection, reason, error),
+                observed_at,
+            } => self.begin_end_at(connection, reason, error, observed_at),
             Request::Admin { actor, op, reply } => self.handle_admin(actor, op, reply),
             Request::ScheduledCommands { candidates } => self.handle_scheduled_commands(candidates),
             Request::ScheduleTick => {
@@ -1079,6 +1117,16 @@ impl Manager {
         reason: DisconnectReason,
         error: Option<SocketError>,
     ) {
+        self.begin_end_at(connection, reason, error, self.exam.now());
+    }
+
+    fn begin_end_at(
+        &mut self,
+        connection: Connection,
+        reason: DisconnectReason,
+        error: Option<SocketError>,
+        observed_at: OffsetDateTime,
+    ) {
         let student = connection.student;
         let Some(slot) = self.students.get_mut(&student) else {
             return;
@@ -1144,7 +1192,7 @@ impl Manager {
         let lost = LostConnection {
             connection,
             reason,
-            observed_at: self.exam.now(),
+            observed_at,
             last_seen_at,
             pending_error: error,
             close: None,
@@ -1330,6 +1378,10 @@ impl Manager {
                 continue;
             }
             let command = if current.state == candidate.state {
+                let phase = exam_phase_at(candidate.start_at, candidate.end_at, self.exam.now());
+                if !command_matches_phase(&candidate.command, phase) {
+                    continue;
+                }
                 candidate.command
             } else if let Some(re_eval) =
                 self.exam
@@ -2013,7 +2065,7 @@ impl Manager {
             let _ = peer.close.send(Some(socket_err));
             return;
         }
-        let outcome = match outcome {
+        let mut outcome = match outcome {
             Some(Ok(BatchOutput::Connected(outcome))) => outcome,
             Some(Err(err)) => {
                 let socket_err = SocketError::domain(&err);
@@ -2046,11 +2098,24 @@ impl Manager {
             return;
         }
 
-        let exam_times = match &outcome.sync {
-            ServerMessage::Sync {
-                start_at, end_at, ..
-            } => Some((*start_at, *end_at)),
-            _ => None,
+        let exam_times = if let ServerMessage::Sync {
+            server_time,
+            phase,
+            start_at,
+            end_at,
+            ..
+        } = &mut outcome.sync
+        {
+            // Admission evidence uses the observation time. The wire clock
+            // anchors the client and must reflect when we send the snapshot.
+            *server_time = self.exam.now();
+            *phase = exam_phase_at(*start_at, *end_at, *server_time);
+            outcome
+                .commands
+                .retain(|command| command_matches_phase(command, *phase));
+            Some((*start_at, *end_at))
+        } else {
+            None
         };
         let deadline = Instant::now() + self.config.heartbeat_timeout;
         let mut current = Current {
