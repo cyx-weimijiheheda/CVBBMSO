@@ -285,6 +285,9 @@ async fn enrollment_is_rechecked_and_removal_preserves_prior_evidence() {
         Err(DomainError::NotEnrolled)
     ));
     sync(&f.connect(hello).await, ExamPhase::Running, 1);
+    let incidents = f.incidents().await;
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].kind, "navigation_denied");
 }
 
 #[tokio::test]
@@ -494,6 +497,59 @@ async fn out_of_order_events_preserve_ack_and_reject_conflicting_recording_summa
         events.iter().map(|event| event.seq).collect::<Vec<_>>(),
         [1, 2, 3, i64::MAX]
     );
+}
+
+#[tokio::test]
+async fn waiting_room_disconnects_and_replacements_do_not_record_connection_incidents() {
+    let f = Fixture::memory().await;
+    let hello = ready();
+    f.connect(hello.clone()).await;
+    f.connect(hello.clone()).await;
+    assert!(f.incidents().await.is_empty());
+
+    for reason in [DisconnectReason::Closed, DisconnectReason::HeartbeatTimeout] {
+        f.service.disconnect(f.exam, USER, reason).await.unwrap();
+        assert!(!f.runtime().await.connected);
+        f.connect(hello.clone()).await;
+        assert!(f.incidents().await.is_empty());
+    }
+
+    f.service.recover_online().await.unwrap();
+    assert!(!f.runtime().await.connected);
+    f.set(START);
+    let admitted = f.connect(hello).await;
+    command(&admitted.commands[0], CommandName::StartExam, START);
+    assert!(f.incidents().await.is_empty());
+}
+
+#[tokio::test]
+async fn ready_connections_at_start_record_and_restore_each_loss_once() {
+    let f = Fixture::memory().await;
+    let hello = ready();
+    f.set(START);
+    f.connect(hello.clone()).await;
+
+    // The same clock instant can contain several committed lifecycle transitions.
+    for count in 1..=2 {
+        for _ in 0..2 {
+            f.service
+                .disconnect(f.exam, USER, DisconnectReason::HeartbeatTimeout)
+                .await
+                .unwrap();
+        }
+        assert!(!f.runtime().await.connected);
+        assert_eq!(f.runtime().await.execution, ExecutionState::Ready);
+        let before = f.incidents().await;
+        assert_eq!(before.len(), 2 * count - 1);
+
+        f.connect(hello.clone()).await;
+        let after = f.incidents().await;
+        assert_eq!(after.len(), 2 * count);
+        for kind in ["connection_lost", "connection_restored"] {
+            assert_eq!(after.iter().filter(|row| row.kind == kind).count(), count);
+        }
+        assert!(after.iter().all(|row| row.occurred_at == time(START)));
+    }
 }
 
 #[tokio::test]

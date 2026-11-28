@@ -200,6 +200,34 @@ async fn advance_ack(
     Ok(())
 }
 
+pub(crate) async fn has_unrestored_connection_loss(
+    tx: &DatabaseTransaction,
+    key: &StudentKey,
+    start_at: OffsetDateTime,
+) -> Result<bool, DomainError> {
+    use incident::Column;
+
+    // The rowid records SQLite insertion order even when a loss and its recovery
+    // share a timestamp. Their random UUIDs are only a display-order tiebreaker.
+    let latest = incident::Entity::find()
+        .select_only()
+        .columns([Column::Kind, Column::OccurredAt])
+        .filter(Column::ExamId.eq(&key.exam))
+        .filter(Column::OjUserId.eq(key.user))
+        .filter(Column::Kind.is_in(["connection_lost", "connection_restored"]))
+        .order_by_desc(Expr::col("rowid"))
+        .limit(1)
+        .into_tuple::<(String, String)>()
+        .one(tx)
+        .await?;
+    match latest {
+        Some((kind, occurred_at)) if kind == "connection_lost" => {
+            Ok(db::parse_time(&occurred_at)? >= start_at)
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(crate) async fn save_server_incident(
     tx: &DatabaseTransaction,
     key: &StudentKey,

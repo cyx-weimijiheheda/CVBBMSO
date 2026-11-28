@@ -461,7 +461,8 @@ impl ExamService {
         .await
     }
 
-    /// Turns the current connection offline and records loss if unfinished.
+    /// Turns the current connection offline. Records a loss only when observed
+    /// at or after the exam start and the exam is unfinished for this student.
     ///
     /// # Errors
     ///
@@ -479,7 +480,8 @@ impl ExamService {
 
     /// Turns the current connection offline using the original observation time.
     ///
-    /// Use the same time when retrying the same loss after temporary contention.
+    /// Uses that time to decide whether the loss was at or after the exam start.
+    /// Pass the same time when retrying after temporary contention.
     ///
     /// # Errors
     ///
@@ -786,6 +788,7 @@ async fn connect(
     use runtime::Column;
 
     let exam = db::enrollment(tx, key).await?;
+    let (start_at, end_at) = exam.times()?;
     let old = Runtime::find(tx, key).await?;
     let mut committed = old
         .as_ref()
@@ -801,7 +804,7 @@ async fn connect(
         return Err(DomainError::Conflict);
     }
     if let Some(old) = &old {
-        restore_connection(tx, key, old, hello, now).await?;
+        restore_connection(tx, key, old, hello, start_at, now).await?;
     }
     let ack_event_through = old.map_or(0, |runtime| runtime.ack_event_through);
     let state = committed.unwrap_or(hello.state);
@@ -834,7 +837,6 @@ async fn connect(
     .exec_without_returning(tx)
     .await?;
 
-    let (start_at, end_at) = exam.times()?;
     let phase = db::phase(start_at, end_at, now);
     // A client that missed the ACK must be able to report the end result again.
     let command_state = if hello.state.execution == ExecutionState::Finalizing {
@@ -863,11 +865,12 @@ async fn restore_connection(
     key: &StudentKey,
     old: &Runtime,
     hello: &ClientHello,
+    start_at: OffsetDateTime,
     now: OffsetDateTime,
 ) -> Result<(), DomainError> {
     let old_execution = old.state()?.execution;
     if old_execution != ExecutionState::Finished {
-        if old.connected {
+        let restore_loss = if old.connected && now >= start_at {
             events::save_server_incident(
                 tx,
                 key,
@@ -876,8 +879,15 @@ async fn restore_connection(
                 Some(DisconnectReason::Replaced.detail()),
             )
             .await?;
+            true
+        } else if !old.connected {
+            events::has_unrestored_connection_loss(tx, key, start_at).await?
+        } else {
+            false
+        };
+        if restore_loss {
+            events::save_server_incident(tx, key, "connection_restored", now, None).await?;
         }
-        events::save_server_incident(tx, key, "connection_restored", now, None).await?;
     }
     if old.instance_id != hello.instance_id.to_string()
         && matches!(
@@ -956,25 +966,33 @@ pub(crate) async fn disconnect(
     tx: &DatabaseTransaction,
     runtime: &Runtime,
     reason: DisconnectReason,
-    now: OffsetDateTime,
+    observed_at: OffsetDateTime,
 ) -> Result<(), DomainError> {
-    disconnect_with_last_seen(tx, runtime, reason, now, None).await
+    disconnect_with_last_seen(tx, runtime, reason, observed_at, None).await
 }
 
 pub(crate) async fn disconnect_with_last_seen(
     tx: &DatabaseTransaction,
     runtime: &Runtime,
     reason: DisconnectReason,
-    now: OffsetDateTime,
+    observed_at: OffsetDateTime,
     last_seen_at: Option<OffsetDateTime>,
 ) -> Result<(), DomainError> {
     if !runtime.connected {
         return Ok(());
     }
     let key = runtime.key()?;
-    if runtime.state()?.execution != ExecutionState::Finished {
-        events::save_server_incident(tx, &key, "connection_lost", now, Some(reason.detail()))
-            .await?;
+    if runtime.state()?.execution != ExecutionState::Finished
+        && observed_at >= db::parse_time(&db::exam(tx, &key.exam).await?.start_at)?
+    {
+        events::save_server_incident(
+            tx,
+            &key,
+            "connection_lost",
+            observed_at,
+            Some(reason.detail()),
+        )
+        .await?;
     }
     let mut active = runtime::ActiveModel {
         exam_id: Set(key.exam.clone()),

@@ -737,6 +737,7 @@ async fn sqlite_contention_keeps_a_second_socket_open() {
     lock.execute_unprepared("UPDATE exams SET title = title")
         .await
         .unwrap();
+    fixture.clock.store(START, Ordering::Relaxed);
     close_socket(&fixture, &mut first).await;
 
     send(&mut other, &ClientMessage::Heartbeat).await;
@@ -816,9 +817,9 @@ async fn closing_during_sqlite_contention_discards_the_blocked_event() {
     keep_clock_paused.abort();
     time::resume();
     assert!(incidents(&fixture).await.is_empty());
-    lock.rollback().await.unwrap();
-
+    // The disconnect was observed before the exam, but only commits after it starts.
     fixture.clock.store(START, Ordering::Relaxed);
+    lock.rollback().await.unwrap();
     let mut replacement = open_socket(&fixture, &state, 0).await;
     let start = command(&mut replacement, CommandName::StartExam, START).await;
     let event = navigation(1, "replacement event");
@@ -837,14 +838,10 @@ async fn closing_during_sqlite_contention_discards_the_blocked_event() {
             .collect::<Vec<_>>(),
         [event]
     );
-    let lost: Vec<_> = incidents(&fixture)
-        .await
-        .into_iter()
-        .filter(|item| item.kind == "connection_lost")
-        .collect();
-    assert_eq!(lost.len(), 1);
-    assert_eq!(lost[0].detail.as_deref(), Some("closed"));
-    assert_eq!(lost[0].occurred_at, instant(START - 1));
+    assert!(incidents(&fixture).await.iter().all(|item| !matches!(
+        item.kind.as_str(),
+        "connection_lost" | "connection_restored"
+    )));
     let runtime = fixture
         .admin(AdminOperation::StudentsShow {
             exam_id: fixture.exam_id,
@@ -866,6 +863,7 @@ async fn persistent_sqlite_contention_exhausts_the_retry_budget() {
     lock.execute_unprepared("UPDATE exams SET title = title")
         .await
         .unwrap();
+    fixture.clock.store(START, Ordering::Relaxed);
     send(&mut socket, &navigation(1, "blocked event")).await;
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -893,6 +891,7 @@ async fn disconnect_storage_failure_is_reconciled() {
     let db = Database::connect(&fixture.database_url).await.unwrap();
     db.execute_unprepared("CREATE TRIGGER reject_disconnect BEFORE UPDATE OF connected ON student_runtimes WHEN NEW.connected = 0 BEGIN SELECT RAISE(ABORT, 'test failure'); END")
         .await.unwrap();
+    fixture.clock.store(START, Ordering::Relaxed);
     close_socket(&fixture, &mut socket).await;
     let mut replacement = fixture.upgrade(&fixture.path(), COOKIE).await.unwrap();
     send(&mut replacement, &state).await;
@@ -1555,20 +1554,9 @@ async fn replacement_ignores_old_close_timeout_and_event_notices() {
     );
     fixture.state.hub.barrier().await;
     assert!(events(&fixture).await.is_empty());
-    let mut incidents = incidents(&fixture).await;
-    incidents.sort_by(|left, right| left.kind.cmp(&right.kind));
-    assert_eq!(
-        incidents
-            .iter()
-            .map(|incident| incident.kind.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "connection_lost",
-            "connection_restored",
-            "process_restarted"
-        ]
-    );
-    assert_eq!(incidents[0].detail.as_deref(), Some("replaced"));
+    let incidents = incidents(&fixture).await;
+    assert_eq!(incidents.len(), 1);
+    assert_eq!(incidents[0].kind, "process_restarted");
     send(&mut current, &navigation(1, "current")).await;
     close_socket(&fixture, &mut current).await;
     assert_eq!(events(&fixture).await.len(), 1);
@@ -1629,6 +1617,7 @@ async fn heartbeat_renews_the_exact_deadline_and_timeout_is_recorded_once() {
     ));
     assert!(incidents(&fixture).await.is_empty());
 
+    fixture.clock.store(START, Ordering::Relaxed);
     let writer = Database::connect(&fixture.database_url).await.unwrap();
     let lock = writer.begin().await.unwrap();
     lock.execute_unprepared("UPDATE exams SET title = title")
