@@ -534,7 +534,7 @@ async fn close_obeys_both_exam_boundaries_while_ready_and_reconnecting() {
         offline.state,
         state(ExecutionState::Ready, RecordingState::Idle)
     );
-    assert!(harness.script.calls().is_empty());
+    assert_eq!(harness.script.calls(), Vec::<&str>::new());
 
     tokio::time::advance(Duration::from_secs(10)).await;
     handle.try_shutdown().await.unwrap();
@@ -581,7 +581,7 @@ async fn reconnect_sync_updates_the_exit_boundary_without_reopening_the_preexam_
             Err(ExamError::ReportingPending)
         ));
     }
-    assert!(harness.script.calls().is_empty());
+    assert_eq!(harness.script.calls(), Vec::<&str>::new());
     handle.shutdown().await.unwrap();
     conn.closed().await;
 }
