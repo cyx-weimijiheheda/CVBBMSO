@@ -1,7 +1,13 @@
+use std::sync::Arc;
+
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]
 pub(super) struct Migration;
+
+const EVENTS: &str = "events";
+const EVENTS_NEXT: &str = "events_next";
+const EVENT_COLUMNS: [&str; 5] = ["exam_id", "oj_user_id", "seq", "event", "received_at"];
 
 #[sea_orm_migration::async_trait::async_trait]
 impl MigrationTrait for Migration {
@@ -10,44 +16,81 @@ impl MigrationTrait for Migration {
     }
 
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        rebuild(manager, "write_id INTEGER PRIMARY KEY,", "UNIQUE").await?;
-        manager.get_connection().execute_unprepared(
-            "CREATE INDEX idx_events_received_at ON events (exam_id, oj_user_id, received_at DESC, seq DESC)",
-        ).await?;
-        Ok(())
+        rebuild(manager, true).await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_events_received_at")
+                    .table(EVENTS)
+                    .col("exam_id")
+                    .col("oj_user_id")
+                    .col(("received_at", IndexOrder::Desc))
+                    .col(("seq", IndexOrder::Desc))
+                    .take(),
+            )
+            .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        rebuild(manager, "", "PRIMARY KEY").await
+        rebuild(manager, false).await
     }
 }
 
-async fn rebuild(
-    manager: &SchemaManager<'_>,
-    write_id: &str,
-    student_key: &str,
-) -> Result<(), DbErr> {
-    let db = manager.get_connection();
-    db.execute_unprepared(&format!(
-        "CREATE TABLE events_next (
-            {write_id}
-            exam_id TEXT NOT NULL,
-            oj_user_id INTEGER NOT NULL CHECK (oj_user_id > 0),
-            seq INTEGER NOT NULL CHECK (typeof(seq) = 'integer' AND seq >= 1),
-            event TEXT NOT NULL,
-            received_at TEXT NOT NULL,
-            {student_key} (exam_id, oj_user_id, seq),
-            FOREIGN KEY (exam_id, oj_user_id) REFERENCES student_runtimes (exam_id, oj_user_id)
-        )"
-    ))
-    .await?;
-    db.execute_unprepared(
-        "INSERT INTO events_next (exam_id, oj_user_id, seq, event, received_at)
-         SELECT exam_id, oj_user_id, seq, event, received_at FROM events",
-    )
-    .await?;
-    db.execute_unprepared("DROP TABLE events").await?;
-    db.execute_unprepared("ALTER TABLE events_next RENAME TO events")
+async fn rebuild(manager: &SchemaManager<'_>, with_write_id: bool) -> Result<(), DbErr> {
+    let mut table = Table::create();
+    table.table(EVENTS_NEXT);
+    let mut student_key = Index::create();
+    student_key.col("exam_id").col("oj_user_id").col("seq");
+    if with_write_id {
+        table
+            .col(ColumnDef::new("write_id").integer().primary_key())
+            .index(student_key.unique());
+    } else {
+        table.primary_key(&mut student_key);
+    }
+    manager
+        .create_table(
+            table
+                .col(ColumnDef::new("exam_id").text().not_null())
+                .col(
+                    ColumnDef::new("oj_user_id")
+                        .integer()
+                        .not_null()
+                        .check(Expr::col("oj_user_id").gt(0)),
+                )
+                .col(
+                    ColumnDef::new("seq").integer().not_null().check(
+                        Func::cust("typeof")
+                            .arg(Expr::col("seq"))
+                            .eq("integer")
+                            .and(Expr::col("seq").gte(1)),
+                    ),
+                )
+                .col(ColumnDef::new("event").text().not_null())
+                .col(ColumnDef::new("received_at").text().not_null())
+                .foreign_key(
+                    ForeignKey::create()
+                        .from(EVENTS_NEXT, ("exam_id", "oj_user_id"))
+                        .to("student_runtimes", ("exam_id", "oj_user_id")),
+                )
+                .take(),
+        )
         .await?;
-    Ok(())
+
+    let mut copy = Query::insert();
+    copy.into_table(EVENTS_NEXT)
+        .columns(EVENT_COLUMNS)
+        .select_from(Query::select().columns(EVENT_COLUMNS).from(EVENTS).take())
+        .map_err(|source| DbErr::TryIntoErr {
+            from: "event selection",
+            into: "event copy",
+            source: Arc::new(source),
+        })?;
+    manager.execute(copy).await?;
+    manager
+        .drop_table(Table::drop().table(EVENTS).take())
+        .await?;
+    manager
+        .rename_table(Table::rename().table(EVENTS_NEXT, EVENTS).take())
+        .await
 }
