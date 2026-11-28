@@ -1,26 +1,12 @@
 # 客户端发布
 
-推送 `vMAJOR.MINOR.PATCH` 标签会运行 GitHub Actions 的 `Release` 工作流。标签必须指向 `main` 历史中的提交，版本号必须与 `cvbbmso-client` 的 Cargo 版本一致。CI 通过后，工作流构建 Windows x64 MSI、Apple Silicon DMG 和 Intel DMG，校验全部三个安装包的 SHA-256，然后将安装包和对应的 `.sha256` 文件发布到同一个 GitHub Release。Windows MSI 经过安装和卸载检查，为未签名版本。macOS DMG 使用 Developer ID 签名并通过 Apple 公证。
+推送 `vMAJOR.MINOR.PATCH` 标签会运行 GitHub Actions 的 `Release` 工作流。标签必须指向 `main` 历史中的提交，版本号必须与 `cvbbmso-client` 的 Cargo 版本一致。CI 通过后，工作流构建 Windows x64 MSI、Apple Silicon DMG 和 Intel DMG，校验全部三个安装包的 SHA-256，然后将安装包和对应的 `.sha256` 文件发布到同一个 GitHub Release。
+
+Windows MSI 经过安装和卸载检查，为未签名版本。两种 macOS DMG 的文件名均以 `-candidate.dmg` 结尾，包内 App 和 helper 使用 ad hoc 签名。候选包未经 Apple 公证，Gatekeeper 可能阻止首次启动。参见 [macOS 客户端部署](macos-client.md#考前启动)。
 
 ## GitHub Actions 配置
 
-在仓库的 **Settings → Secrets and variables → Actions → Variables** 设置以下变量。
-
-| 变量 | 值 |
-| --- | --- |
-| `CVBBMSO_SERVER_ORIGIN` | 监考服务的 HTTPS Origin，例如 `https://monitor.example.org`。可含端口。客户端与 macOS helper 在编译时读取该值。 |
-| `CVBBMSO_MACOS_TEAM_ID` | 与 Developer ID Application 证书对应的 Apple Team ID。 |
-| `CVBBMSO_MACOS_SIGN_IDENTITY` | Developer ID Application 证书的完整签名标识，例如 `Developer ID Application: Example University (TEAMID1234)`。 |
-
-在 **Settings → Environments** 创建 `release` 环境并添加以下 Secrets。若配置环境的部署标签规则，应允许 `v*`。同一套签名和公证凭据用于两个 macOS 架构。
-
-| Secret | 值 |
-| --- | --- |
-| `APPLE_CERTIFICATE_BASE64` | 包含 Developer ID Application 证书及私钥的 `.p12` 文件的 Base64。 |
-| `APPLE_CERTIFICATE_PASSWORD` | `.p12` 的导出密码。 |
-| `APPLE_API_KEY_BASE64` | 用于 `notarytool` 的 App Store Connect 团队 API 私钥 `.p8` 文件的 Base64。 |
-| `APPLE_API_KEY_ID` | App Store Connect API Key ID。 |
-| `APPLE_API_ISSUER` | App Store Connect API Issuer ID。 |
+在仓库的 **Settings → Secrets and variables → Actions → Variables** 设置 `CVBBMSO_SERVER_ORIGIN`，值为监考服务的 HTTPS Origin，可含端口，例如 `https://monitor.example.org`。客户端与 macOS helper 在编译时读取该值。发布流程无需 Apple 证书或公证凭据。
 
 ## 发布与重试
 

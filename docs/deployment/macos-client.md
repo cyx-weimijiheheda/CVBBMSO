@@ -4,6 +4,8 @@ CVBBMSO 提供 Apple Silicon 和 Intel 两种 DMG，要求 macOS 14 或更新版
 
 ## 考前启动
 
+GitHub Release 提供的 `-candidate.dmg` 包含 ad hoc 签名的 App 和 helper，未经 Apple 公证。Gatekeeper 可能阻止首次启动。部署前应在考场设备上按组织策略确认能否运行候选包。参见 [Apple 的 macOS 安全说明](https://support.apple.com/zh-cn/102445)。
+
 1. 从监考方取得适合设备架构的 DMG 和 SHA-256。用 `shasum -a 256 -c <校验文件>` 核对后，打开映像，将 `CVBBMSO.app` 拖到「应用程序」。推出映像，再从「应用程序」双击 CVBBMSO。
 2. 客户端通过设备和网络检查后会自动请求一次系统管理员授权。管理员在 macOS 提示框中授权。需要退出时先取消授权。取消或失败后，控制窗可重试，Accoding 和考试入口保持关闭。
 3. 授权成功后，系统安装或更新受保护的应用副本，并启动网络守卫。守卫以当前桌面用户身份启动客户端，引导窗口随接棒结束。若系统要求录屏权限，在「系统设置 → 隐私与安全性」允许 CVBBMSO 录制屏幕。需要重启时先退出客户端，再从「应用程序」双击 CVBBMSO。
@@ -26,7 +28,7 @@ sudo '/Library/Application Support/com.cvbbmso-client/CVBBMSO.app/Contents/Helpe
 
 ## 构建和核验
 
-使用对应架构的原生 macOS、macOS SDK 和 `rust-toolchain.toml` 指定的 Rust 工具链。以下命令生成临时签名的候选 DMG 和独立 SHA-256 文件。
+使用对应架构的原生 macOS、macOS SDK 和 `rust-toolchain.toml` 指定的 Rust 工具链。以下命令生成包含 ad hoc 签名 App 的候选 DMG 和独立 SHA-256 文件。GitHub Release 也使用此模式。参见 [客户端发布](client-release.md)。
 
 ```sh
 export CVBBMSO_SERVER_ORIGIN=https://monitor.example.edu/

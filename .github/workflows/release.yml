@@ -117,7 +117,6 @@ jobs:
   macos:
     name: Build macOS DMG (${{ matrix.target }})
     needs: [prepare, ci]
-    environment: release
     strategy:
       fail-fast: false
       matrix:
@@ -135,55 +134,17 @@ jobs:
           toolchain: "1.99.1"
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Sign, notarize and verify the DMG
+      - name: Build and verify the ad hoc signed app in the candidate DMG
         shell: bash
         env:
           CVBBMSO_SERVER_ORIGIN: ${{ needs.prepare.outputs.origin }}
-          CVBBMSO_MACOS_TEAM_ID: ${{ vars.CVBBMSO_MACOS_TEAM_ID }}
-          CVBBMSO_MACOS_SIGN_IDENTITY: ${{ vars.CVBBMSO_MACOS_SIGN_IDENTITY }}
-          CVBBMSO_MACOS_NOTARY_PROFILE: cvbbmso-release
-          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-        run: |
-          : "${CVBBMSO_MACOS_TEAM_ID:?Set the Apple Team ID.}"
-          : "${CVBBMSO_MACOS_SIGN_IDENTITY:?Set the Developer ID Application identity.}"
-          : "${APPLE_CERTIFICATE_BASE64:?Set the Developer ID certificate and private key.}"
-          : "${APPLE_CERTIFICATE_PASSWORD:?Set the certificate password.}"
-          : "${APPLE_API_KEY_BASE64:?Set the App Store Connect API private key.}"
-          : "${APPLE_API_KEY_ID:?Set the App Store Connect API key ID.}"
-          : "${APPLE_API_ISSUER:?Set the App Store Connect API issuer ID.}"
-
-          umask 077
-          certificate="$RUNNER_TEMP/cvbbmso-signing.p12"
-          api_key="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
-          keychain="$RUNNER_TEMP/cvbbmso-signing.keychain-db"
-          trap '/usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true; /bin/rm -f -- "$certificate" "$api_key"' EXIT
-          printf '%s' "$APPLE_CERTIFICATE_BASE64" | /usr/bin/base64 -D > "$certificate"
-          printf '%s' "$APPLE_API_KEY_BASE64" | /usr/bin/base64 -D > "$api_key"
-          password=$(/usr/bin/openssl rand -hex 32)
-          echo "::add-mask::$password"
-          /usr/bin/security create-keychain -p "$password" "$keychain"
-          /usr/bin/security set-keychain-settings -lut 3600 "$keychain"
-          /usr/bin/security unlock-keychain -p "$password" "$keychain"
-          /usr/bin/security import "$certificate" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          /usr/bin/security list-keychains -d user -s "$keychain"
-          /usr/bin/security default-keychain -d user -s "$keychain"
-          /usr/bin/security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
-          /usr/bin/xcrun notarytool store-credentials "$CVBBMSO_MACOS_NOTARY_PROFILE" \
-            --keychain "$keychain" --key "$api_key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER"
-          /bin/rm -f -- "$certificate" "$api_key"
-          unset APPLE_CERTIFICATE_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER
-
-          ./deploy/macos-egress/build-dmg.sh release
+        run: ./deploy/macos-egress/build-dmg.sh candidate
       - uses: actions/upload-artifact@v4
         with:
           name: release-package-macos-${{ matrix.target }}
           path: |
-            target/${{ matrix.target }}/release/*.dmg
-            target/${{ matrix.target }}/release/*.dmg.sha256
+            target/${{ matrix.target }}/release/*-candidate.dmg
+            target/${{ matrix.target }}/release/*-candidate.dmg.sha256
           if-no-files-found: error
           overwrite: true
 
@@ -209,8 +170,8 @@ jobs:
         run: |
           packages=(
             "CVBBMSO_${VERSION}_x64_en-US.msi"
-            "CVBBMSO-$VERSION-aarch64-apple-darwin-${SOURCE_REVISION:0:12}.dmg"
-            "CVBBMSO-$VERSION-x86_64-apple-darwin-${SOURCE_REVISION:0:12}.dmg"
+            "CVBBMSO-$VERSION-aarch64-apple-darwin-${SOURCE_REVISION:0:12}-candidate.dmg"
+            "CVBBMSO-$VERSION-x86_64-apple-darwin-${SOURCE_REVISION:0:12}-candidate.dmg"
           )
           assets=()
           for package in "${packages[@]}"; do
@@ -224,7 +185,8 @@ jobs:
               exit 1
             fi
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME"
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME" \
+              --notes 'The macOS candidate DMGs contain ad hoc signed apps without Apple notarization. Gatekeeper may block them on first launch.'
           fi
           gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           gh release edit "$GITHUB_REF_NAME" --draft=false
