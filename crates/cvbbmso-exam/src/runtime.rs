@@ -99,6 +99,7 @@ impl Default for Timing {
 #[derive(Debug)]
 pub(crate) enum Request {
     Notice(UiNotice),
+    TryShutdown(oneshot::Sender<Result<(), ExamError>>),
     Shutdown(oneshot::Sender<Result<(), ExamError>>),
 }
 
@@ -192,7 +193,6 @@ where
         state,
         last_error_code: None,
         clock: None,
-        end_at: None,
         command: None,
         reconnect_at: None,
         backoff: timing.reconnect_min,
@@ -310,6 +310,10 @@ fn code_error(code: &str) -> ExamError {
 struct Clock {
     server_time: OffsetDateTime,
     at: Instant,
+    start_at: OffsetDateTime,
+    end_at: OffsetDateTime,
+    /// A later sync may adjust the estimate, but cannot reopen the pre-exam window.
+    started_before_sync: bool,
 }
 
 impl Clock {
@@ -359,7 +363,6 @@ struct Runtime<C> {
     state: ClientState,
     last_error_code: Option<String>,
     clock: Option<Clock>,
-    end_at: Option<OffsetDateTime>,
     command: Option<Active>,
     reconnect_at: Option<Instant>,
     backoff: Duration,
@@ -401,8 +404,13 @@ impl<C: Capture> Runtime<C> {
                     Some(Request::Notice(UiNotice::NavigationDenied { target_origin })) => {
                         self.navigation_denied(target_origin).await;
                     }
-                    Some(Request::Shutdown(reply)) => {
-                        let _ = reply.send(self.stop().await);
+                    Some(Request::TryShutdown(reply)) if !self.can_shut_down() => {
+                        let _ = reply.send(Err(ExamError::ReportingPending));
+                    }
+                    Some(Request::TryShutdown(reply) | Request::Shutdown(reply)) => {
+                        let result = self.stop().await;
+                        drop(self);
+                        let _ = reply.send(result);
                         return;
                     }
                     None => {
@@ -425,6 +433,17 @@ impl<C: Capture> Runtime<C> {
                 Some(event) = self.recorder.recv() => self.recorder_event(event).await,
                 () = sleep_until_some(deadline) => self.tick().await,
             }
+        }
+    }
+
+    fn can_shut_down(&self) -> bool {
+        match self.state.execution {
+            ExecutionState::Finished => true,
+            ExecutionState::Ready => self.clock.is_some_and(|clock| {
+                let now = clock.now();
+                now >= clock.end_at || (!clock.started_before_sync && now < clock.start_at)
+            }),
+            _ => false,
         }
     }
 
@@ -498,8 +517,8 @@ impl<C: Capture> Runtime<C> {
         if self.state.execution != ExecutionState::Recording {
             return None;
         }
-        let (clock, end_at) = (self.clock?, self.end_at?);
-        Some(clock.instant_of(end_at.saturating_add(END_GRACE)))
+        let clock = self.clock?;
+        Some(clock.instant_of(clock.end_at.saturating_add(END_GRACE)))
     }
 
     async fn tick(&mut self) {
@@ -599,6 +618,7 @@ impl<C: Capture> Runtime<C> {
             ServerMessage::Sync {
                 server_time,
                 phase,
+                start_at,
                 end_at,
                 ack_event_through,
                 ..
@@ -607,8 +627,12 @@ impl<C: Capture> Runtime<C> {
                     server_time,
                     // Recorder restoration and journal writes can delay handling.
                     at: received_at,
+                    start_at,
+                    end_at,
+                    started_before_sync: self.clock.is_some_and(|clock| {
+                        clock.started_before_sync || clock.now() >= clock.start_at
+                    }),
                 });
-                self.end_at = Some(end_at);
                 self.connected = true;
                 self.backoff = self.timing.reconnect_min;
                 self.last_error_code = None;

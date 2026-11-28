@@ -104,11 +104,21 @@ fn segment(index: u32) -> SegmentMeta {
 
 fn sync(phase: ExamPhase, ack_event_through: i64) -> ServerMessage {
     let now = OffsetDateTime::now_utc();
+    let start_at = if phase == ExamPhase::Scheduled {
+        now + Duration::from_secs(60)
+    } else {
+        now - Duration::from_secs(60)
+    };
+    let end_at = if phase == ExamPhase::Ended {
+        now
+    } else {
+        now + Duration::from_secs(3600)
+    };
     ServerMessage::Sync {
         server_time: now,
         phase,
-        start_at: now - Duration::from_secs(60),
-        end_at: now + Duration::from_secs(3600),
+        start_at,
+        end_at,
         recording_policy: RecordingPolicy::new(30, 15).unwrap(),
         ack_event_through,
     }
@@ -483,6 +493,97 @@ async fn connect_sends_hello_with_the_session_and_waits_for_sync() {
     let view = handle.subscribe().borrow().clone();
     assert!(view.connected);
     assert_eq!(view.exam_id, EXAM);
+
+    handle.try_shutdown().await.unwrap();
+    conn.closed().await;
+    assert_eq!(harness.script.calls(), ["stop"]);
+}
+
+#[tokio::test]
+async fn close_obeys_both_exam_boundaries_while_ready_and_reconnecting() {
+    let mut harness = Harness::new().await;
+    let pending = harness.begin(ExamPhase::Scheduled).await;
+    let mut conn = harness.accept().await;
+    assert!(matches!(conn.recv().await, ClientMessage::Hello(_)));
+
+    let server_time = OffsetDateTime::UNIX_EPOCH;
+    conn.send(ServerMessage::Sync {
+        phase: ExamPhase::Scheduled,
+        server_time,
+        start_at: server_time + Duration::from_secs(10),
+        end_at: server_time + Duration::from_secs(20),
+        recording_policy: RecordingPolicy::new(30, 15).unwrap(),
+        ack_event_through: 0,
+    })
+    .await;
+    let handle = pending.await.unwrap().unwrap();
+    let mut view = handle.subscribe();
+    drop(conn);
+
+    let mut conn = harness.accept().await;
+    assert!(matches!(conn.recv().await, ClientMessage::Hello(_)));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(matches!(
+        handle.try_shutdown().await,
+        Err(ExamError::ReportingPending)
+    ));
+    let offline = view.borrow_and_update().clone();
+    assert!(!offline.connected);
+    assert_eq!(
+        offline.state,
+        state(ExecutionState::Ready, RecordingState::Idle)
+    );
+    assert!(harness.script.calls().is_empty());
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    handle.try_shutdown().await.unwrap();
+    tokio::time::resume();
+    conn.closed().await;
+    assert_eq!(harness.script.calls(), ["stop"]);
+}
+
+#[tokio::test]
+async fn reconnect_sync_updates_the_exit_boundary_without_reopening_the_preexam_window() {
+    let mut harness = Harness::new().await;
+    let start_at = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(60);
+    let end_at = start_at + Duration::from_secs(60);
+    let sync = |phase, server_time| ServerMessage::Sync {
+        phase,
+        server_time,
+        start_at,
+        end_at,
+        recording_policy: RecordingPolicy::new(30, 15).unwrap(),
+        ack_event_through: 0,
+    };
+    let pending = harness.begin(ExamPhase::Scheduled).await;
+    let mut conn = harness.accept().await;
+    assert!(matches!(conn.recv().await, ClientMessage::Hello(_)));
+    let before_start = start_at - Duration::from_secs(30);
+    conn.send(sync(ExamPhase::Scheduled, before_start)).await;
+    let handle = pending.await.unwrap().unwrap();
+    let mut view = handle.subscribe();
+
+    for (phase, server_time) in [
+        (ExamPhase::Running, start_at),
+        (ExamPhase::Scheduled, before_start),
+    ] {
+        drop(conn);
+        conn = harness.accept().await;
+        assert!(matches!(conn.recv().await, ClientMessage::Hello(_)));
+        conn.send(sync(phase, server_time)).await;
+        timeout(WAIT, view.wait_for(|view| view.connected))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            handle.try_shutdown().await,
+            Err(ExamError::ReportingPending)
+        ));
+    }
+    assert!(harness.script.calls().is_empty());
+    handle.shutdown().await.unwrap();
+    conn.closed().await;
 }
 
 #[tokio::test]
@@ -521,6 +622,10 @@ async fn commands_drive_the_recording_through_the_end_handshake() {
     );
     expect_result(&conn.recv().await, 2, CommandStatus::Completed);
 
+    assert!(matches!(
+        handle.try_shutdown().await,
+        Err(ExamError::ReportingPending)
+    ));
     conn.send(ack(1)).await;
     conn.send(ack(2)).await;
     conn.closed().await;
@@ -533,6 +638,7 @@ async fn commands_drive_the_recording_through_the_end_handshake() {
     .unwrap()
     .unwrap();
     assert_eq!(harness.script.calls(), ["start", "finish"]);
+    handle.try_shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -880,8 +986,10 @@ async fn a_full_send_queue_cannot_hold_recording_past_the_offline_deadline() {
         clock: Some(Clock {
             server_time,
             at: Instant::now(),
+            start_at: OffsetDateTime::UNIX_EPOCH,
+            end_at: server_time - END_GRACE + Duration::from_secs(2),
+            started_before_sync: false,
         }),
-        end_at: Some(server_time - END_GRACE + Duration::from_secs(2)),
         command: None,
         reconnect_at: None,
         backoff: Duration::from_secs(60),

@@ -30,6 +30,9 @@ pub enum ExamError {
     /// The exam ended and this candidate has no pending journal to resume.
     #[error("exam has ended and there is no pending local finalization")]
     ExamEnded,
+    /// The exam is in progress or its final report still awaits acknowledgement.
+    #[error("exam is in progress or reporting is pending")]
+    ReportingPending,
     /// The recorder could not be opened or driven.
     #[error("recording failed")]
     Recording(#[source] RecordingError),
