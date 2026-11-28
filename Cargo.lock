@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "cvbbmso-accoding"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cvbbmso-protocol",
  "http",
@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "cvbbmso-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1197,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "cvbbmso-domain"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cvbbmso-protocol",
  "migration",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "cvbbmso-exam"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cvbbmso-accoding",
  "cvbbmso-protocol",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "cvbbmso-network"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "core-foundation",
  "libc",
@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "cvbbmso-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "insta",
  "proptest",
@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "cvbbmso-recorder"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "block2",
  "cvbbmso-protocol",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "cvbbmso-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3013,7 +3013,7 @@ dependencies = [
 
 [[package]]
 name = "migration"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "sea-orm-migration",
  "tokio",
