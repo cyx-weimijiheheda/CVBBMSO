@@ -410,7 +410,7 @@ async fn run(
     let admission = app.state::<Admission>();
     let mut admission_updates = admission.subscribe();
     let mut guard_close_failed = false;
-    let (code, result) = loop {
+    loop {
         if admission.is_ready() && opening.is_none() && active.is_none() && recovery.is_none() {
             recovery = Some(recovery::Worker::start(app.clone(), instance_id));
         }
@@ -499,42 +499,66 @@ async fn run(
             }
             () = forward_notice(delivery) => None,
         };
-        let Some((code, reply)) = exit_request else {
-            continue;
-        };
-        let result = if code == 0 {
-            try_close(&sessions, opening.is_some(), &mut active, &snapshot).await
-        } else {
-            Ok(())
-        };
-        let denied = match result {
-            Err(ExamCommandError::ReportingPending) => Some(ExamCommandError::ReportingPending),
-            _ if !admission.request_exit(&app) => Some(ExamCommandError::AdmissionUnavailable),
-            _ => None,
-        };
-        if let Some(error) = denied {
-            if let Some(reply) = reply {
-                let _ = reply.send(Err(error));
-            } else {
-                sessions.exit.send_replace(Exit::Running);
-                if matches!(error, ExamCommandError::ReportingPending) {
-                    let _ = app.emit_to(EventTarget::webview(UI), "confirm-exit", error);
-                }
-            }
-            continue;
+        if let Some(request) = exit_request
+            && try_exit(
+                &app,
+                request,
+                &mut opening,
+                &mut active,
+                &snapshot,
+                &mut recovery,
+                guard_close_failed,
+            )
+            .await
+        {
+            return;
         }
-        if let Some(reply) = reply {
-            sessions.exit.send_replace(Exit::Requested(code));
-            let _ = reply.send(Ok(()));
-        }
-        break (code, result);
+    }
+}
+
+async fn try_exit(
+    app: &AppHandle,
+    (code, reply): (i32, Option<Reply>),
+    opening: &mut Option<Opening>,
+    active: &mut Option<Active>,
+    snapshot: &watch::Sender<Option<ClientView>>,
+    recovery: &mut Option<recovery::Worker>,
+    guard_close_failed: bool,
+) -> bool {
+    let sessions = app.state::<ExamSession>();
+    let admission = app.state::<Admission>();
+    let result = if code == 0 {
+        try_close(&sessions, opening.is_some(), active, snapshot).await
+    } else {
+        Ok(())
     };
-    recovery::stop(&mut recovery).await;
-    let forced = clear(&sessions, &mut opening, &mut active, &snapshot).await;
+    let denied = match result {
+        Err(ExamCommandError::ReportingPending) => Some(ExamCommandError::ReportingPending),
+        _ if !admission.request_exit(app) => Some(ExamCommandError::AdmissionUnavailable),
+        _ => None,
+    };
+    if let Some(error) = denied {
+        if let Some(reply) = reply {
+            let _ = reply.send(Err(error));
+        } else {
+            sessions.exit.send_replace(Exit::Running);
+            if matches!(error, ExamCommandError::ReportingPending) {
+                let _ = app.emit_to(EventTarget::webview(UI), "confirm-exit", error);
+            }
+        }
+        return false;
+    }
+    if let Some(reply) = reply {
+        sessions.exit.send_replace(Exit::Requested(code));
+        let _ = reply.send(Ok(()));
+    }
+    recovery::stop(recovery).await;
+    let forced = clear(&sessions, opening, active, snapshot).await;
     let cleanup = admission.shutdown().await;
     let failed = result.is_err() || forced.is_err() || cleanup.is_err() || guard_close_failed;
     let exit_code = if failed && code == 0 { 1 } else { code };
-    finish_exit(&app, exit_code, cleanup).await;
+    finish_exit(app, exit_code, cleanup).await;
+    true
 }
 
 async fn try_close(
