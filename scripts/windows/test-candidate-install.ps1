@@ -10,7 +10,8 @@ $msi = (Resolve-Path -LiteralPath (Join-Path $CandidateDirectory $manifest.file)
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash -ne $manifest.sha256) {
     throw 'The installer hash does not match candidate.json.'
 }
-$executable = Join-Path $env:ProgramFiles 'CVBBMSO/cvbbmso-client.exe'
+$installation = Join-Path $env:ProgramFiles 'CVBBMSO'
+$executable = Join-Path $installation 'cvbbmso-client.exe'
 $data = Join-Path $env:LOCALAPPDATA 'edu.buaa.accoding.cvbbmso'
 $fixture = Join-Path $data "exams/$([Guid]::NewGuid())/42/recording"
 if (Test-Path -LiteralPath $executable) { throw 'The runner already has a CVBBMSO installation.' }
@@ -30,6 +31,11 @@ Invoke-Installer '/i' 'install.log'
 try {
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         throw 'The per-machine installation did not install the client in Program Files.'
+    }
+    $pdb = Get-ChildItem -LiteralPath $installation -Recurse -Force -File -Filter '*.pdb' |
+        Select-Object -First 1
+    if ($pdb) {
+        throw "The installer deployed a PDB file at $($pdb.FullName)."
     }
     $tool = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
     if (-not $tool) {
@@ -57,4 +63,4 @@ if (Test-Path -LiteralPath $executable) { throw 'The uninstaller did not remove 
 if ((Get-Content -Raw -LiteralPath $fixturePath) -ne $sentinel) {
     throw 'Uninstall did not preserve the existing recording directory.'
 }
-Write-Host 'Verified per-machine x64 installation, static Visual C++ runtime, and preservation of recording data on uninstall.'
+Write-Host 'Verified per-machine x64 installation, absence of PDB files, static Visual C++ runtime, and preservation of recording data on uninstall.'
