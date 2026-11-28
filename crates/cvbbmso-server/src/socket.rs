@@ -12,7 +12,9 @@ use tokio_tungstenite::tungstenite::{Error as WebSocketError, error::ProtocolErr
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::hub::{Connection, Hub, OUTBOUND_CAPACITY, Peer, SessionAck, SocketError, StudentKey};
+use crate::hub::{
+    Connection, Hub, OUTBOUND_CAPACITY, ObservedEnd, Peer, SessionAck, SocketError, StudentKey,
+};
 
 pub(crate) async fn run(
     socket: WebSocket,
@@ -76,14 +78,31 @@ async fn session(
     let (mut writer, mut reader) = socket.split();
     let write = write_frames(&mut writer, outgoing, closing, timeout);
     let read = async {
-        if let Ok(deadline) = admission.await {
-            read_frames(&mut reader, &hub, connection, deadline).await;
-        }
+        let deadline = admission.await.ok()?;
+        read_frames(&mut reader, &hub, connection, deadline).await
     };
+    drive_session(&hub, connection, read, write).await;
+}
+
+pub(super) async fn drive_session(
+    hub: &Hub,
+    connection: Connection,
+    read: impl Future<Output = Option<ObservedEnd>>,
+    write: impl Future<Output = ()>,
+) {
     tokio::pin!(write);
-    tokio::select! {
-        () = &mut write => hub.end(connection, DisconnectReason::Closed, None).await,
-        () = read => write.await,
+    let end = tokio::select! {
+        () = &mut write => {
+            hub.end(connection, DisconnectReason::Closed, None).await;
+            return;
+        }
+        end = read => end,
+    };
+    if let Some(end) = end {
+        // Keep draining the writer even when the Hub mailbox delays the disconnect notice.
+        tokio::join!(hub.end_observed(connection, end), write);
+    } else {
+        write.await;
     }
 }
 
@@ -105,7 +124,7 @@ pub(super) async fn read_frames(
     hub: &Hub,
     connection: Connection,
     mut deadline: Instant,
-) {
+) -> Option<ObservedEnd> {
     let max_pending = hub.max_per_conn_pending();
     let mut in_flight: FuturesUnordered<oneshot::Receiver<SessionAck>> = FuturesUnordered::new();
 
@@ -113,23 +132,20 @@ pub(super) async fn read_frames(
         // Apply TCP backpressure when this connection has reached its pending reliable message cap.
         // Pause and resume heartbeat tracking in Hub so both sides share one deadline.
         if in_flight.len() >= max_pending {
-            if hub.pause_heartbeat(connection).await.is_none() {
-                return;
-            }
+            hub.pause_heartbeat(connection).await?;
             while in_flight.len() >= max_pending {
                 match in_flight.next().await {
                     Some(Ok(SessionAck::Deadline(renewed))) => {
                         deadline = deadline.max(renewed);
                     }
                     Some(Ok(SessionAck::Paused)) => {}
-                    Some(Err(_)) => return,
+                    Some(Err(_)) => return None,
                     None => break,
                 }
             }
-            match hub.resume_heartbeat(connection).await {
-                Some(SessionAck::Deadline(renewed)) => deadline = deadline.max(renewed),
-                Some(SessionAck::Paused) => {}
-                None => return,
+            match hub.resume_heartbeat(connection).await? {
+                SessionAck::Deadline(renewed) => deadline = deadline.max(renewed),
+                SessionAck::Paused => {}
             }
             continue;
         }
@@ -143,7 +159,7 @@ pub(super) async fn read_frames(
                         continue;
                     }
                     Some(Ok(SessionAck::Paused)) | None => continue,
-                    Some(Err(_)) => return,
+                    Some(Err(_)) => return None,
                 }
             }
             incoming = next_message(reader, deadline) => incoming,
@@ -168,29 +184,20 @@ pub(super) async fn read_frames(
         };
 
         if matches!(message, ClientMessage::Heartbeat) {
-            match hub.heartbeat(connection, received_at).await {
-                Some(SessionAck::Deadline(renewed)) => deadline = deadline.max(renewed),
-                Some(SessionAck::Paused) => {}
-                None => return,
+            match hub.heartbeat(connection, received_at).await? {
+                SessionAck::Deadline(renewed) => deadline = deadline.max(renewed),
+                SessionAck::Paused => {}
             }
             continue;
         }
 
-        let Some(permit) =
-            acquire_permit(hub, connection, bytes, &mut in_flight, &mut deadline).await
-        else {
-            return;
-        };
-
-        let Some(completion) = hub
+        let permit = acquire_permit(hub, connection, bytes, &mut in_flight, &mut deadline).await?;
+        let completion = hub
             .enqueue_reliable(connection, message, received_at, permit)
-            .await
-        else {
-            return;
-        };
+            .await?;
         in_flight.push(completion);
     };
-    hub.end(connection, reason, error).await;
+    Some(hub.observe_end(reason, error))
 }
 
 async fn acquire_permit(

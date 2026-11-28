@@ -88,6 +88,12 @@ pub(crate) enum SessionAck {
     Paused,
 }
 
+pub(crate) struct ObservedEnd {
+    reason: DisconnectReason,
+    error: Option<SocketError>,
+    observed_at: OffsetDateTime,
+}
+
 struct HeartbeatMsg {
     connection: Connection,
     received_at: Instant,
@@ -250,21 +256,36 @@ impl Hub {
         }
     }
 
+    pub(crate) fn observe_end(
+        &self,
+        reason: DisconnectReason,
+        error: Option<SocketError>,
+    ) -> ObservedEnd {
+        ObservedEnd {
+            reason,
+            error,
+            observed_at: self.exam.now(),
+        }
+    }
+
     pub(crate) async fn end(
         &self,
         connection: Connection,
         reason: DisconnectReason,
         error: Option<SocketError>,
     ) {
-        // The connection can end before there is space in the Hub mailbox.
-        let observed_at = self.exam.now();
+        self.end_observed(connection, self.observe_end(reason, error))
+            .await;
+    }
+
+    pub(crate) async fn end_observed(&self, connection: Connection, end: ObservedEnd) {
         let _ = self
             .requests
             .send(Request::End {
                 connection,
-                reason,
-                error,
-                observed_at,
+                reason: end.reason,
+                error: end.error,
+                observed_at: end.observed_at,
             })
             .await;
     }

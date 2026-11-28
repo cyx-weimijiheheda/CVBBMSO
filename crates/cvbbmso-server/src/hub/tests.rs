@@ -9,7 +9,7 @@ use futures_util::{StreamExt, stream};
 use tokio::time;
 
 use super::*;
-use crate::socket::read_frames;
+use crate::socket::{drive_session, read_frames};
 
 #[tokio::test]
 async fn heartbeats_bypass_blocked_reliable_writes_and_renew_deadline() {
@@ -77,10 +77,11 @@ async fn heartbeats_bypass_blocked_reliable_writes_and_renew_deadline() {
     };
 
     time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
+        let (end, ()) = tokio::join!(
             read_frames(&mut reader, &hub, connection, old_deadline),
             simulate_hub
         );
+        assert!(end.is_none());
     })
     .await
     .unwrap();
@@ -178,10 +179,11 @@ async fn per_connection_backpressure_pauses_reading_without_heartbeat_timeout() 
     };
 
     time::timeout(Duration::from_secs(20), async {
-        tokio::join!(
+        let (end, ()) = tokio::join!(
             read_frames(&mut reader, &hub, connection, Instant::now() + timeout),
             simulate_hub
         );
+        assert!(end.is_none());
     })
     .await
     .unwrap();
@@ -369,6 +371,82 @@ async fn admission_refreshes_sync_and_leaves_phase_transitions_to_scheduler() {
 }
 
 #[tokio::test]
+async fn writer_failure_keeps_the_earlier_read_close_when_the_hub_mailbox_is_full() {
+    use std::cell::Cell;
+
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    let before_start = start - Duration::from_secs(1);
+    let (exam, clock) = open_test_storage_at(before_start).await;
+    let (mut hub, mut manager) = Manager::new(exam, Duration::from_secs(25));
+    (hub.requests, manager.requests) = mpsc::channel(1);
+    assert!(hub.requests.try_send(Request::ScheduleTick).is_ok());
+    let connection = Connection {
+        student: StudentKey {
+            exam_id: Uuid::new_v4(),
+            oj_user_id: 1,
+        },
+        id: Uuid::new_v4(),
+        request_id: Uuid::new_v4(),
+    };
+
+    let read_closed = Cell::new(false);
+    let mut reader = stream::iter(std::iter::once_with(|| {
+        read_closed.set(true);
+        Ok(Message::Close(None))
+    }));
+    let read = read_frames(
+        &mut reader,
+        &hub,
+        connection,
+        Instant::now() + Duration::from_secs(25),
+    );
+    let (fail_write, failure) = oneshot::channel();
+    let writer_finished = Cell::new(false);
+    let write = async {
+        failure.await.unwrap();
+        writer_finished.set(true);
+    };
+    let session = drive_session(&hub, connection, read, write);
+    tokio::pin!(session);
+
+    tokio::select! {
+        biased;
+        () = &mut session => panic!("the Hub mailbox should still be full"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(read_closed.get());
+
+    clock.store(start.unix_timestamp(), Ordering::Relaxed);
+    fail_write.send(()).unwrap();
+    tokio::select! {
+        biased;
+        () = &mut session => panic!("the Hub mailbox should still be full"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(writer_finished.get());
+
+    assert!(matches!(
+        manager.requests.try_recv(),
+        Ok(Request::ScheduleTick)
+    ));
+    session.await;
+    let Ok(Request::End {
+        connection: ended,
+        reason,
+        error,
+        observed_at,
+    }) = manager.requests.try_recv()
+    else {
+        panic!("expected the socket's disconnect notification");
+    };
+    assert_eq!(ended.id, connection.id);
+    assert_eq!(reason, DisconnectReason::Closed);
+    assert!(error.is_none());
+    assert_eq!(observed_at, before_start);
+    assert!(manager.requests.is_empty());
+}
+
+#[tokio::test]
 async fn socket_end_keeps_the_observation_time_while_the_hub_mailbox_is_full() {
     let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
     for reason in [DisconnectReason::Closed, DisconnectReason::HeartbeatTimeout] {
@@ -517,7 +595,10 @@ async fn backpressure_resume_updates_real_hub_deadline_for_queued_heartbeat() {
     );
     let reader_hub = hub.clone();
     let reader_task = tokio::spawn(async move {
-        read_frames(&mut reader, &reader_hub, connection, initial_deadline).await;
+        let end = read_frames(&mut reader, &reader_hub, connection, initial_deadline)
+            .await
+            .expect("expected the reader to observe the close");
+        reader_hub.end_observed(connection, end).await;
     });
 
     // Event #1 enters DatabaseWriter (450ms > 300ms timeout); event #2 fills max_per_conn_pending=2.
