@@ -22,6 +22,7 @@ const rosterForms = ["import-form", "roster-file-form"];
 let session = null;
 let selection = null;
 let evidenceRequest = null;
+let eventState = null;
 let view = "exams";
 
 function node(tag, text) {
@@ -147,7 +148,7 @@ async function refreshDashboard() {
     if (current && selection === current) {
       await Promise.all([
         refreshRoster(true),
-        view === "evidence" ? loadEvidence() : null,
+        view === "evidence" ? loadEvidence({ keepPage: true }) : null,
       ]);
     }
   } catch (error) {
@@ -280,6 +281,10 @@ async function refreshRoster(force = false) {
 }
 
 function clearEvidence(message) {
+  eventState = null;
+  element("event-pagination").hidden = true;
+  element("event-sort-label").hidden = true;
+  element("event-refresh-status").textContent = "";
   element("incidents").replaceChildren(node("li", message));
   element("events").replaceChildren(node("li", message));
   element("recording").textContent = message;
@@ -291,7 +296,7 @@ function evidenceIdentity(id, identities) {
   return `${number} · ${identity?.nickname ?? "昵称待同步"}`;
 }
 
-async function loadEvidence() {
+async function loadEvidence({ keepPage = false } = {}) {
   const current = selection;
   const marker = {};
   evidenceRequest = marker;
@@ -299,11 +304,22 @@ async function loadEvidence() {
   const id = element("student-select").value;
   const query = id ? `?oj_user_id=${id}` : "";
   const studentPath = `/exams/${current.id}/students/${id}`;
-  clearEvidence("正在加载…");
+  const eventPath = `${studentPath}/events`;
+  const keepEvents = keepPage && eventState?.path === eventPath;
+  if (!keepEvents) clearEvidence("正在加载…");
+  if (id && !keepEvents) {
+    const sort = element("event-sort").value;
+    eventState = { path: eventPath, sort, cursors: [null], next: null, snapshot: null, identity: evidenceIdentity(id, new Map()) };
+    element("event-sort-label").hidden = false;
+    loadEventPage();
+  } else if (keepEvents) {
+    loadEventPage();
+  } else {
+    element("events").replaceChildren(node("li", "选择一位考生以查看事件"));
+  }
   try {
-    const [incidents, events, recording, students] = await Promise.all([
+    const [incidents, recording, students] = await Promise.all([
       request(`/exams/${current.id}/incidents${query}`),
-      id ? request(`${studentPath}/events`) : [],
       id ? request(`${studentPath}/recording`, { allowMissing: true }) : null,
       request(`/exams/${current.id}/student-identities`),
     ]);
@@ -312,18 +328,102 @@ async function loadEvidence() {
     element("incidents").replaceChildren(...(incidents.length ? incidents.map((item) => node("li",
       `${formatTime(item.occurred_at)} · ${evidenceIdentity(item.oj_user_id, identities)} · ${item.source === "server" ? "服务端" : "客户端"} · ${item.kind}${item.detail ? ` · ${item.detail}` : ""}`
     )) : [node("li", "暂无异常记录")]));
-    element("events").replaceChildren(...(events.length ? events.map((item) => {
-      const entry = node("li", `#${item.seq} · ${formatTime(item.received_at)} · ${evidenceIdentity(id, identities)}`);
-      const details = node("details");
-      details.append(node("summary", item.event.kind), node("pre", JSON.stringify(item.event, null, 2)));
-      entry.append(details);
-      return entry;
-    }) : [node("li", id ? "暂无上报事件" : "选择一位考生以查看事件")]));
+    if (id && eventState?.path === eventPath) {
+      eventState.identity = evidenceIdentity(id, identities);
+      for (const label of element("events").querySelectorAll(".event-identity")) {
+        label.textContent = eventState.identity;
+      }
+    }
     element("recording").textContent = recording ? `${recording.segment_count} 个分片 · SHA-256：${recording.merged_sha256}` : id ? "暂无录像摘要" : "选择一位考生以查看录像摘要";
   } catch (error) {
     if (current !== selection || marker !== evidenceRequest) return;
-    clearEvidence("读取失败，可点击刷新重试");
+    element("incidents").replaceChildren(node("li", "读取失败，可点击刷新重试"));
+    element("recording").textContent = "读取失败，可点击刷新重试";
     report(error);
+  }
+}
+
+function renderEventControls(state, message) {
+  const page = state.cursors.length;
+  element("event-pagination").hidden = !state.loaded;
+  element("event-page-number").textContent = `第 ${page} 页`;
+  element("event-latest").disabled = page === 1 || state.navigating;
+  element("event-newer").disabled = page === 1 || state.navigating;
+  element("event-older").disabled = !state.next || state.navigating;
+  element("event-refresh-status").textContent = message;
+}
+
+function renderEvents(items, automatic, identity) {
+  const list = element("events");
+  const retained = new Set(items.map((item) => item.seq));
+  const outgoing = [...list.children].filter((entry) => !retained.has(entry.dataset.seq));
+  if (automatic && outgoing.some((entry) => entry.querySelector("details[open]") || entry.contains(document.activeElement))) {
+    return false;
+  }
+  if (!items.length) {
+    if (list.firstElementChild?.textContent !== "暂无上报事件") {
+      list.replaceChildren(node("li", "暂无上报事件"));
+    }
+    return true;
+  }
+  for (const entry of outgoing) entry.remove();
+  const existing = new Map([...list.children].map((entry) => [entry.dataset.seq, entry]));
+  let position = list.firstElementChild;
+  for (const item of items) {
+    if (existing.has(item.seq)) {
+      position = existing.get(item.seq).nextElementSibling;
+      continue;
+    }
+    const entry = node("li", `#${item.seq} · ${formatTime(item.received_at)}`);
+    const label = node("span", identity);
+    label.className = "event-identity";
+    entry.dataset.seq = item.seq;
+    const details = node("details");
+    details.append(node("summary", item.event.kind), node("pre", JSON.stringify(item.event, null, 2)));
+    entry.append(" · ", label, details);
+    list.insertBefore(entry, position);
+  }
+  return true;
+}
+
+async function loadEventPage(cursors, automatic = false) {
+  const state = eventState;
+  if (!state || state.navigating || (automatic && state.pending)) return;
+  const target = cursors ?? state.cursors;
+  const before = target.at(-1);
+  const marker = {};
+  state.pending = marker;
+  state.navigating = !automatic;
+  const order = state.sort === "sequence" ? "事件序号倒序" : "接收时间倒序";
+  const status = before ? `${order} · 历史页不自动刷新` : `${order} · 每 5 秒刷新`;
+  if (!automatic) renderEventControls(state, "正在加载事件…");
+  let message = status;
+  try {
+    const query = new URLSearchParams({ sort: state.sort });
+    if (before) {
+      query.set("before", before);
+      query.set("snapshot", state.snapshot);
+    }
+    const page = await request(`${state.path}?${query}`);
+    if (state !== eventState || marker !== state.pending) return;
+    if (!renderEvents(page.items, automatic, state.identity)) {
+      message = "有新事件 · 关闭展开详情或移开焦点后更新，也可手动刷新";
+      return;
+    }
+    state.cursors = target;
+    state.next = page.next_before;
+    state.snapshot = page.snapshot;
+    state.loaded = true;
+  } catch (error) {
+    if (state !== eventState || marker !== state.pending) return;
+    message = state.loaded ? "刷新失败 · 保留上次结果" : "读取失败 · 可点击刷新重试";
+    if (!state.loaded) element("events").replaceChildren(node("li", message));
+  } finally {
+    if (state === eventState && marker === state.pending) {
+      state.pending = null;
+      state.navigating = false;
+      renderEventControls(state, message);
+    }
   }
 }
 
@@ -418,14 +518,21 @@ handleForm("roster-file-form", async (fields, form) => {
 element("logout").addEventListener("click", resetSession);
 element("refresh-dashboard").addEventListener("click", refreshDashboard);
 element("exam-select").addEventListener("change", chooseExam);
-element("student-select").addEventListener("change", loadEvidence);
-element("refresh-evidence").addEventListener("click", loadEvidence);
+element("student-select").addEventListener("change", () => loadEvidence());
+element("refresh-evidence").addEventListener("click", () => loadEvidence({ keepPage: true }));
+element("event-sort").addEventListener("change", () => loadEvidence());
+element("event-latest").addEventListener("click", () => loadEventPage([null]));
+element("event-newer").addEventListener("click", () => loadEventPage(eventState.cursors.slice(0, -1)));
+element("event-older").addEventListener("click", () => loadEventPage([...eventState.cursors, eventState.next]));
 for (const button of document.querySelectorAll("[data-view]")) {
   button.addEventListener("click", () => {
+    if (button.dataset.view === view) return;
     selectView(button.dataset.view);
     if (view === "evidence") loadEvidence();
   });
 }
 setInterval(() => {
-  if (!document.hidden && selection) refreshRoster().catch(report);
+  if (document.hidden) return;
+  if (selection) refreshRoster().catch(report);
+  if (view === "evidence" && eventState?.cursors.length === 1) loadEventPage(undefined, true);
 }, 5000);

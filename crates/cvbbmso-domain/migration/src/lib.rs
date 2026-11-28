@@ -6,6 +6,7 @@ mod m20261121_043144_initial;
 mod m20261126_000001_add_connection_id;
 mod m20261127_000001_student_enrollments;
 mod m20261127_000002_student_profiles;
+mod m20261128_000001_add_event_write_id;
 
 /// Applies the exam schema migrations in order.
 pub struct Migrator;
@@ -18,6 +19,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261126_000001_add_connection_id::Migration),
             Box::new(m20261127_000001_student_enrollments::Migration),
             Box::new(m20261127_000002_student_profiles::Migration),
+            Box::new(m20261128_000001_add_event_write_id::Migration),
         ]
     }
 }

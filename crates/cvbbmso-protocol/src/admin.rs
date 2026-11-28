@@ -151,6 +151,40 @@ pub struct Event {
     pub received_at: OffsetDateTime,
 }
 
+/// Selects the latest events or an older page.
+#[derive(Debug, Deserialize)]
+pub struct EventPageQuery {
+    /// Sequence of the last event on the previous page.
+    pub before: Option<i64>,
+    /// Write watermark from the same page as the sequence cursor.
+    pub snapshot: Option<i64>,
+    /// Ordering, defaulting to most recently received first.
+    #[serde(default)]
+    pub sort: EventSort,
+}
+
+/// Supported sort orders for reliable events.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventSort {
+    /// Receive time descending, then sequence descending.
+    #[default]
+    ReceivedAt,
+    /// Sequence descending.
+    Sequence,
+}
+
+/// A page of reliable events in the requested order.
+#[derive(Debug, Serialize)]
+pub struct EventPage {
+    /// Up to 20 events.
+    pub items: Vec<Event>,
+    /// Decimal sequence cursor for the next older page, or null at the end.
+    pub next_before: Option<String>,
+    /// Decimal write watermark to reuse when requesting older pages.
+    pub snapshot: String,
+}
+
 /// Error body for a rejected admin API operation.
 #[derive(Debug, Serialize)]
 pub struct ErrorResponse {

@@ -38,11 +38,15 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_clock(now).await
+    }
+
+    async fn with_clock(clock: impl Fn() -> OffsetDateTime + Send + Sync + 'static) -> Self {
         let files = tempfile::tempdir().unwrap();
         let path = files.path().join("admin.sqlite");
-        let path = path.display().to_string().replace('\\', "/");
+        let sqlite_path = path.to_string_lossy().replace('\\', "/");
         let exam = Arc::new(
-            ExamService::open_with_clock(&format!("sqlite://{path}?mode=rwc"), now)
+            ExamService::open_with_clock(&format!("sqlite://{sqlite_path}?mode=rwc"), clock)
                 .await
                 .unwrap(),
         );
@@ -455,12 +459,203 @@ async fn exposes_incident_and_event_evidence_but_no_recording_when_missing() {
         .request(Method::GET, &format!("{student}/events"), None)
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(events[0]["seq"], "1");
-    assert_eq!(events[0]["event"]["data"]["detail"], "test evidence");
+    assert_eq!(events["items"][0]["seq"], "1");
+    assert_eq!(
+        events["items"][0]["event"]["data"]["detail"],
+        "test evidence"
+    );
+    assert!(events["next_before"].is_null());
     assert_eq!(
         fixture
             .request(Method::GET, &format!("{student}/recording"), None)
             .await,
         (StatusCode::NOT_FOUND, json!({"code": "NOT_FOUND"}))
     );
+}
+
+#[tokio::test]
+async fn event_pages_hide_late_arrivals_until_a_new_snapshot() {
+    let fixture = Fixture::new().await;
+    let exam_id = fixture.create().await;
+    let base = format!("/exams/{exam_id}");
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            &format!("{base}/participants"),
+            Some(json!({"oj_user_ids": ["12"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture.connect(exam_id, 12).await;
+    let append = |seq| {
+        fixture.exam.receive(
+            exam_id,
+            12,
+            ClientMessage::Event {
+                seq,
+                event: ExamEvent::Incident(ClientIncident {
+                    code: IncidentCode::NavigationDenied,
+                    occurred_at: now(),
+                    detail: None,
+                }),
+            },
+        )
+    };
+    let path = format!("{base}/students/12/events");
+    let (status, empty) = fixture.request(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        empty,
+        json!({"items": [], "next_before": null, "snapshot": "0"})
+    );
+    for seq in (1..=61).filter(|seq| *seq != 41) {
+        append(seq).await.unwrap();
+    }
+    let (status, latest) = fixture.request(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_order(&latest, 42..=61);
+    assert_eq!(latest["next_before"], "42");
+    let snapshot = latest["snapshot"].as_str().unwrap();
+    let second = format!("{path}?before=42&snapshot={snapshot}");
+    let (status, older) = fixture.request(Method::GET, &second, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_order(&older, 21..=40);
+    assert_eq!(older["next_before"], "21");
+
+    append(41).await.unwrap();
+    assert_eq!(
+        fixture.request(Method::GET, &second, None).await,
+        (StatusCode::OK, older)
+    );
+    let (status, older) = fixture
+        .request(
+            Method::GET,
+            &format!("{path}?before=21&snapshot={snapshot}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_order(&older, 1..=20);
+    assert!(older["next_before"].is_null());
+
+    let (status, refreshed) = fixture.request(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let refreshed_snapshot = refreshed["snapshot"].as_str().unwrap();
+    assert_ne!(snapshot, refreshed_snapshot);
+    let (status, refreshed) = fixture
+        .request(
+            Method::GET,
+            &format!("{path}?before=42&snapshot={refreshed_snapshot}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_order(&refreshed, 22..=41);
+    assert_eq!(refreshed["next_before"], "22");
+
+    for invalid in [
+        "before=0&snapshot=1",
+        "before=-1&snapshot=1",
+        "before=9223372036854775808&snapshot=1",
+        "before=1",
+        "snapshot=1",
+        "before=1&snapshot=0",
+    ] {
+        let (status, _) = fixture
+            .request(Method::GET, &format!("{path}?{invalid}"), None)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}
+
+fn assert_event_order(page: &Value, expected: std::ops::RangeInclusive<i64>) {
+    assert_eq!(event_sequences(page), expected.rev().collect::<Vec<_>>());
+}
+
+fn event_sequences(page: &Value) -> Vec<i64> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["seq"].as_str().unwrap().parse::<i64>().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn receive_time_order_pages_across_timestamp_ties_and_late_sequences() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let advanced = Arc::new(AtomicBool::new(false));
+    let clock = Arc::clone(&advanced);
+    let fixture = Fixture::with_clock(move || {
+        now() + time::Duration::seconds(i64::from(clock.load(Ordering::Relaxed)))
+    })
+    .await;
+    let exam_id = fixture.create().await;
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/exams/{exam_id}/participants"),
+            Some(json!({"oj_user_ids": ["12"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture.connect(exam_id, 12).await;
+    let append = |seq| {
+        fixture.exam.receive(
+            exam_id,
+            12,
+            ClientMessage::Event {
+                seq,
+                event: ExamEvent::Incident(ClientIncident {
+                    code: IncidentCode::NavigationDenied,
+                    occurred_at: now(),
+                    detail: None,
+                }),
+            },
+        )
+    };
+    for seq in 2..=22 {
+        append(seq).await.unwrap();
+    }
+    advanced.store(true, Ordering::Relaxed);
+    append(1).await.unwrap();
+
+    let path = format!("/exams/{exam_id}/students/12/events");
+    let (status, latest) = fixture.request(Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut expected = vec![1];
+    expected.extend((4..=22).rev());
+    assert_eq!(event_sequences(&latest), expected);
+    assert_eq!(latest["next_before"], "4");
+    let snapshot = latest["snapshot"].as_str().unwrap();
+    let (status, older) = fixture
+        .request(
+            Method::GET,
+            &format!("{path}?before=4&snapshot={snapshot}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(event_sequences(&older), [3, 2]);
+    assert!(older["next_before"].is_null());
+
+    let (status, sequence) = fixture
+        .request(Method::GET, &format!("{path}?sort=sequence"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_order(&sequence, 3..=22);
+    let (status, sequence_older) = fixture
+        .request(
+            Method::GET,
+            &format!("{path}?sort=sequence&before=3&snapshot={snapshot}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_event_order(&sequence_older, 1..=2);
+    let (status, _) = fixture
+        .request(Method::GET, &format!("{path}?sort=unsupported"), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

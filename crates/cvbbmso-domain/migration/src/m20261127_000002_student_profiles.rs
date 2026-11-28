@@ -3,6 +3,8 @@ use sea_orm_migration::prelude::*;
 #[derive(DeriveMigrationName)]
 pub(super) struct Migration;
 
+const PROFILES: &str = "student_profiles";
+
 #[sea_orm_migration::async_trait::async_trait]
 impl MigrationTrait for Migration {
     fn use_transaction(&self) -> Option<bool> {
@@ -11,13 +13,18 @@ impl MigrationTrait for Migration {
 
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
-            .get_connection()
-            .execute_unprepared(
-                "CREATE TABLE student_profiles (
-                    oj_user_id INTEGER PRIMARY KEY CHECK (oj_user_id > 0),
-                    student_number TEXT,
-                    nickname TEXT
-                )",
+            .create_table(
+                Table::create()
+                    .table(PROFILES)
+                    .col(
+                        ColumnDef::new("oj_user_id")
+                            .integer()
+                            .primary_key()
+                            .check(Expr::col("oj_user_id").gt(0)),
+                    )
+                    .col(ColumnDef::new("student_number").text())
+                    .col(ColumnDef::new("nickname").text())
+                    .take(),
             )
             .await?;
         manager
@@ -41,7 +48,7 @@ impl MigrationTrait for Migration {
             )
             .await?;
         manager
-            .drop_table(Table::drop().table("student_profiles").to_owned())
+            .drop_table(Table::drop().table(PROFILES).take())
             .await
     }
 }

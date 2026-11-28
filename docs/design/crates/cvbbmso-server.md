@@ -83,7 +83,7 @@ cargo run --locked -p cvbbmso-server -- --listen-addr 127.0.0.1:8080 --database-
 | `POST` | `/exams/{exam_id}/student-enrollments/import/{format}` | `200 ImportedParticipants`，请求体为原始 XLSX 或 CSV 文件，`format` 取 `xlsx` 或 `csv` |
 | `DELETE` | `/exams/{exam_id}/student-enrollments/{student_number}` | `204`，考前撤销尚未绑定的学号 |
 | `GET` | `/exams/{exam_id}/incidents` | `200 Incident[]`，支持 `?oj_user_id=...` |
-| `GET` | `/exams/{exam_id}/students/{oj_user_id}/events` | `200 Event[]`，按序号升序 |
+| `GET` | `/exams/{exam_id}/students/{oj_user_id}/events` | `200 EventPage`，默认按接收时间降序，每页最多 20 条 |
 | `GET` | `/exams/{exam_id}/students/{oj_user_id}/recording` | `200 RecordingSummary`，无摘要时返回 `404` |
 
 管理载荷由 `cvbbmso_protocol::admin` 定义。创建考试的标题去掉首尾空白后为 1–120 个字符，起止时间使用带时区的 RFC 3339，`policy` 使用现有 `RecordingPolicy`。控制面板提交 `{"student_numbers":["00001234"]}`，每批 1–1,000 项，逐项为 1–20 位 ASCII 数字字符串，保留前导零。数字 ID 管理接口仍接收 `{"oj_user_ids":["12345"]}`。重复导入已生效的报名会跳过，`count` 只统计本次新增或恢复的报名。管理 JSON 请求体上限为 64 KiB。JSON 中的考生 ID 和事件序号用十进制字符串传输，避免浏览器损失 64 位整数精度。
@@ -92,7 +92,9 @@ cargo run --locked -p cvbbmso-server -- --listen-addr 127.0.0.1:8080 --database-
 
 学号在管理员查看名单后刚好完成绑定时，按学号撤销会返回 `409 CONFLICT`。面板立即刷新，管理员可再次撤销，更新后的操作按绑定的用户 ID 走现有的 Hub 撤销流程。未绑定学号和单独的数字 ID 报名分别撤销。同一账号绑定学号后共用一条有效报名，撤销用户 ID 会同时停用学号报名，已保存的绑定和考试历史仍可查询。
 
-名单合并当前报名和运行记录；`runtime: null` 代表从未连接，`runtime.connected: false` 代表有历史记录但当前离线，`enrolled: false` 代表报名已撤销但仍有运行记录。面板可见时每 5 秒轮询考生状态，异常与事件按需查询。首版历史查询未分页，不提供录像上传、下载或播放。
+名单合并当前报名和运行记录；`runtime: null` 代表从未连接，`runtime.connected: false` 代表有历史记录但当前离线，`enrolled: false` 代表报名已撤销但仍有运行记录。面板可见时每 5 秒轮询考生状态。可靠事件的最新页同样每 5 秒刷新，仅在浏览器页面可见且打开该考生的事件列表时轮询；历史页不自动刷新。异常和录像摘要仍按需查询，不提供录像上传、下载或播放。
+
+事件支持 `sort=received_at`（默认，接收时间倒序，同时间按事件序号倒序）和 `sort=sequence`（事件序号倒序）。响应为 `{"items":[...],"next_before":"21","snapshot":"108"}`，没有下一页时 `next_before` 为 `null`。翻页保持原排序，同时传入该响应的 `next_before`（作为 `before`）和 `snapshot`。乱序补报不改变已打开的历史页。手动刷新保留当前页，切换排序或回到最新时重新取第一页和快照。自动刷新若会移除正在展开或聚焦的事件，则推迟更新并提示；仍在列表内的行不重新挂载。
 
 异常记录和可靠事件按 Accoding ID 关联考生，界面显示学号和 Accoding 的 `nickname`。学号优先使用该场考试已有的绑定，缺少绑定时使用复验返回的校园登录名推导的学号。已验证账号请求报名列表或通过 WebSocket 升级前的资格检查时，服务端尽力刷新显示资料。旧记录在同一账号再次通过会话验证后补齐昵称。昵称是 Accoding 的显示名称。显示资料的保存不创建报名、绑定或运行记录。
 
