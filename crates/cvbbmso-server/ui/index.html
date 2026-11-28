@@ -55,6 +55,11 @@
             <label>学号<textarea name="student_numbers" rows="4" maxlength="24000" required placeholder="00001234&#10;00001235"></textarea></label>
             <button>添加到名单</button>
           </form>
+          <form id="roster-file-form">
+            <label>名单文件<input name="roster" type="file" accept=".xlsx,.csv" required aria-describedby="roster-file-help"></label>
+            <p id="roster-file-help">首行须有「学号」列。Excel 导入所有工作表，CSV 请用 UTF-8 编码。带前导零的学号请存为文本。</p>
+            <button>导入到当前考试</button>
+          </form>
           <ul id="enrollments" class="enrollments"></ul>
         </section>
       </div>

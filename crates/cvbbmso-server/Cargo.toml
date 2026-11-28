@@ -8,7 +8,9 @@ publish.workspace = true
 [dependencies]
 axum = { workspace = true, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 base64.workspace = true
+calamine.workspace = true
 clap = { workspace = true, features = ["derive", "env", "error-context", "help", "std", "usage"] }
+csv.workspace = true
 cvbbmso-accoding.workspace = true
 cvbbmso-domain.workspace = true
 cvbbmso-protocol.workspace = true
@@ -22,6 +24,7 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["ansi", "fmt"] }
 uuid = { workspace = true, features = ["v4"] }
+zip.workspace = true
 
 [dev-dependencies]
 sea-orm = { workspace = true, features = ["runtime-tokio", "sqlx-sqlite"] }

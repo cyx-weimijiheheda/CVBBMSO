@@ -14,7 +14,7 @@ mod student_profiles;
 mod student_registration;
 
 pub use student_profiles::StudentIdentity;
-pub use student_registration::StudentEnrollment;
+pub use student_registration::{MAX_STUDENT_ENROLLMENTS_PER_IMPORT, StudentEnrollment};
 
 pub use admin::{
     AdminOperation, AdminOutput, AdminService, EventRecord, IncidentRecord, ParticipantRecord,

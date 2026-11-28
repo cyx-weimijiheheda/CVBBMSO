@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 use crate::hub::Hub;
 
+mod roster_file;
+
 const TOKEN_LENGTH: usize = 64;
 const ADMIN_ACTOR: &str = "control_panel";
 
@@ -75,6 +77,11 @@ pub(crate) fn router(hub: Hub, token: Token) -> Router {
         .route(
             "/exams/{exam_id}/student-enrollments/{student_number}",
             axum::routing::delete(remove_student_enrollment),
+        )
+        .route(
+            "/exams/{exam_id}/student-enrollments/import/{format}",
+            axum::routing::post(roster_file::import)
+                .layer(DefaultBodyLimit::max(roster_file::MAX_FILE_BYTES)),
         )
         .route("/exams/{exam_id}/participants", axum::routing::post(import))
         .route(
@@ -280,6 +287,9 @@ async fn import_student_enrollments(
     body: Result<Json<ImportStudentEnrollments>, JsonRejection>,
 ) -> Result<Response, AdminError> {
     let Json(body) = body.map_err(|error| AdminError::body(&error))?;
+    if body.student_numbers.len() > 1_000 {
+        return Err(AdminError::INVALID);
+    }
     execute(
         &hub,
         AdminOperation::StudentEnrollmentsImport {

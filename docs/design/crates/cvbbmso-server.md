@@ -80,12 +80,15 @@ cargo run --locked -p cvbbmso-server -- --listen-addr 127.0.0.1:8080 --database-
 | `DELETE` | `/exams/{exam_id}/participants/{oj_user_id}` | `204`，只允许在开考前撤销 |
 | `GET` | `/exams/{exam_id}/student-enrollments` | `200 StudentEnrollment[]`，包含学号、绑定的用户 ID 和报名状态 |
 | `POST` | `/exams/{exam_id}/student-enrollments` | `200 ImportedParticipants`，按学号批量报名 |
+| `POST` | `/exams/{exam_id}/student-enrollments/import/{format}` | `200 ImportedParticipants`，请求体为原始 XLSX 或 CSV 文件，`format` 取 `xlsx` 或 `csv` |
 | `DELETE` | `/exams/{exam_id}/student-enrollments/{student_number}` | `204`，考前撤销尚未绑定的学号 |
 | `GET` | `/exams/{exam_id}/incidents` | `200 Incident[]`，支持 `?oj_user_id=...` |
 | `GET` | `/exams/{exam_id}/students/{oj_user_id}/events` | `200 EventPage`，默认按接收时间降序，每页最多 20 条 |
 | `GET` | `/exams/{exam_id}/students/{oj_user_id}/recording` | `200 RecordingSummary`，无摘要时返回 `404` |
 
 管理载荷由 `cvbbmso_protocol::admin` 定义。创建考试的标题去掉首尾空白后为 1–120 个字符，起止时间使用带时区的 RFC 3339，`policy` 使用现有 `RecordingPolicy`。控制面板提交 `{"student_numbers":["00001234"]}`，每批 1–1,000 项，逐项为 1–20 位 ASCII 数字字符串，保留前导零。数字 ID 管理接口仍接收 `{"oj_user_ids":["12345"]}`。重复导入已生效的报名会跳过，`count` 只统计本次新增或恢复的报名。管理 JSON 请求体上限为 64 KiB。JSON 中的考生 ID 和事件序号用十进制字符串传输，避免浏览器损失 64 位整数精度。
+
+管理面板可将文件导入当前选中的考试。CSV 使用 UTF-8（可带 BOM）。CSV 首行和 XLSX 每张非空工作表的首行都须包含一个「学号」列，其他列和空白学号跳过。XLSX 读取所有工作表，支持文本和最多 15 位的非负整数。带前导零或超过 15 位的学号须存为文本。单文件最多 2 MiB、10,000 条记录，XLSX 解压大小上限 16 MiB。文件校验通过后以一笔事务追加报名。格式错误返回 `ROSTER_FILE_*` 错误码，表头及学号错误附带 CSV 记录序号或 XLSX 工作表名与行号。
 
 学号在管理员查看名单后刚好完成绑定时，按学号撤销会返回 `409 CONFLICT`。面板立即刷新，管理员可再次撤销，更新后的操作按绑定的用户 ID 走现有的 Hub 撤销流程。未绑定学号和单独的数字 ID 报名分别撤销。同一账号绑定学号后共用一条有效报名，撤销用户 ID 会同时停用学号报名，已保存的绑定和考试历史仍可查询。
 

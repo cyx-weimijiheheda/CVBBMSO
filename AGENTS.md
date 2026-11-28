@@ -58,7 +58,8 @@ this file and explaining why.
 | Configuration | `clap` flags + environment variables | No configuration files for the server. |
 | Logging | `tracing` + `tracing-subscriber` | Human-readable logs for the server and client. |
 | Desktop shell | Tauri 2 | Controlled WebView only; no extra browser plugins. |
-| CSV import | `csv` | CLI-side parsing only. |
+| CSV import | `csv` | Administrative file parsing. |
+| XLSX import | `calamine` | Read-only roster parsing. |
 | Test helpers | `proptest`, `wiremock`, `insta`, `tempfile` | See Testing. |
 
 Additional dependency rules:
