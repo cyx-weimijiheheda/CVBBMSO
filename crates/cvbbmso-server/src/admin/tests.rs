@@ -40,8 +40,9 @@ impl Fixture {
     async fn new() -> Self {
         let files = tempfile::tempdir().unwrap();
         let path = files.path().join("admin.sqlite");
+        let path = path.display().to_string().replace('\\', "/");
         let exam = Arc::new(
-            ExamService::open_with_clock(&format!("sqlite://{}?mode=rwc", path.display()), now)
+            ExamService::open_with_clock(&format!("sqlite://{path}?mode=rwc"), now)
                 .await
                 .unwrap(),
         );
@@ -61,12 +62,16 @@ impl Fixture {
         path: &str,
         data: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut request = Request::builder()
+        let body = data.map_or_else(Body::empty, |value| Body::from(value.to_string()));
+        self.request_body(method, path, body).await
+    }
+
+    async fn request_body(&self, method: Method, path: &str, body: Body) -> (StatusCode, Value) {
+        let request = Request::builder()
             .method(method)
             .uri(format!("/api/admin{path}"))
-            .header(header::AUTHORIZATION, format!("Bearer {TEST_ADMIN_TOKEN}"));
-        let body = data.map_or_else(Body::empty, |value| Body::from(value.to_string()));
-        request = request.header(header::CONTENT_TYPE, "application/json");
+            .header(header::AUTHORIZATION, format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json");
         let response = self
             .app
             .clone()
@@ -75,7 +80,7 @@ impl Fixture {
             .unwrap();
         let status = response.status();
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let body = if bytes.is_empty() {
             Value::Null
         } else {
@@ -111,6 +116,45 @@ impl Fixture {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn roster_csv_import_is_atomic_and_accepts_more_than_a_manual_batch() {
+    use std::fmt::Write as _;
+
+    let fixture = Fixture::new().await;
+    let exam_id = fixture.create().await;
+    let roster = format!("/exams/{exam_id}/student-enrollments");
+    let upload = format!("{roster}/import/csv");
+
+    let (status, error) = fixture
+        .request_body(Method::POST, &upload, Body::from("学号\r\n0007\r\n12A\r\n"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "ROSTER_FILE_NUMBER");
+    assert_eq!(error["row"], 3);
+    assert_eq!(
+        fixture.request(Method::GET, &roster, None).await,
+        (StatusCode::OK, json!([]))
+    );
+
+    let mut csv = String::from("\u{feff}备注,学号\r\n");
+    let note = "备,注".repeat(10);
+    for index in 0..1_639 {
+        write!(csv, "\"{note}\",{index:08}\r\n").unwrap();
+    }
+    for expected in [1_639, 0] {
+        assert_eq!(
+            fixture
+                .request_body(Method::POST, &upload, Body::from(csv.clone()))
+                .await,
+            (StatusCode::OK, json!({ "count": expected }))
+        );
+    }
+    let (_, rows) = fixture.request(Method::GET, &roster, None).await;
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1_639);
+    assert_eq!(rows[0]["student_number"], "00000000");
 }
 
 #[tokio::test]

@@ -21,9 +21,11 @@ publish = false
 [workspace.dependencies]
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
+calamine = { version = "0.38", default-features = false }
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 clap = { version = "4.6.8", default-features = false }
 core-foundation = "0.10"
+csv = "1.4"
 cvbbmso-accoding = { version = "0.1.0", path = "crates/cvbbmso-accoding" }
 cvbbmso-domain = { version = "0.1.0", path = "crates/cvbbmso-domain" }
 cvbbmso-exam = { version = "0.1.0", path = "crates/cvbbmso-exam" }
@@ -79,6 +81,7 @@ windows = { version = "0.61", default-features = false }
 windows-core = "0.61"
 windows-sys = "0.61"
 wiremock = "0.6"
+zip = { version = "9.0", default-features = false }
 
 [workspace.lints.rust]
 missing_docs = "warn"

@@ -13,6 +13,9 @@ use crate::{
     entity::{enrollment, exam, student_enrollment as roster},
 };
 
+/// Maximum number of school roster entries accepted in a single import.
+pub const MAX_STUDENT_ENROLLMENTS_PER_IMPORT: usize = 10_000;
+
 /// A school student number on an exam roster.
 #[derive(Debug)]
 pub struct StudentEnrollment {
@@ -127,7 +130,9 @@ pub(crate) async fn import(
     exam_id: Uuid,
     numbers: &[String],
 ) -> Result<usize, DomainError> {
-    if !(1..=1_000).contains(&numbers.len()) || numbers.iter().any(|number| !valid(number)) {
+    if !(1..=MAX_STUDENT_ENROLLMENTS_PER_IMPORT).contains(&numbers.len())
+        || numbers.iter().any(|number| !valid(number))
+    {
         return Err(DomainError::InvalidInput);
     }
     let exam_id = exam_id.to_string();
