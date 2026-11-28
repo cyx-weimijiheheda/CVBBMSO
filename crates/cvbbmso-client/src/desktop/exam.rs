@@ -467,24 +467,7 @@ async fn run(
                 }
             },
             result = joining(&mut opening) => {
-                if let Some(Opening { reply, .. }) = opening.take() {
-                    if !admission.is_ready() {
-                        if let Ok((handle, _)) = result {
-                            guard_close_failed |= handle.shutdown().await.is_err();
-                        }
-                        let _ = reply.send(Err(ExamCommandError::AdmissionUnavailable));
-                        continue;
-                    }
-                    let result = result.map(|(handle, cookies)| {
-                        let mut updates = handle.subscribe();
-                        let view = updates.borrow_and_update().clone();
-                        let inbox = (view.state.execution != ExecutionState::Finished)
-                            .then(|| NoticeInbox::start(&app, cookies));
-                        active = Some(Active { handle, updates, inbox });
-                        publish(&app, &snapshot, view);
-                    });
-                    let _ = reply.send(result);
-                }
+                guard_close_failed |= finish_opening(&app, opening.take(), result, &mut active, &snapshot).await;
                 None
             }
             view = next_view(view_updates) => {
@@ -514,6 +497,41 @@ async fn run(
             return;
         }
     }
+}
+
+async fn finish_opening(
+    app: &AppHandle,
+    opening: Option<Opening>,
+    result: Result<ConnectedExam, ExamCommandError>,
+    active: &mut Option<Active>,
+    snapshot: &watch::Sender<Option<ClientView>>,
+) -> bool {
+    let Some(Opening { reply, .. }) = opening else {
+        return false;
+    };
+    if !app.state::<Admission>().is_ready() {
+        let failed = match result {
+            Ok((handle, _)) => handle.shutdown().await.is_err(),
+            Err(_) => false,
+        };
+        let _ = reply.send(Err(ExamCommandError::AdmissionUnavailable));
+        return failed;
+    }
+
+    let result = result.map(|(handle, cookies)| {
+        let mut updates = handle.subscribe();
+        let view = updates.borrow_and_update().clone();
+        let inbox = (view.state.execution != ExecutionState::Finished)
+            .then(|| NoticeInbox::start(app, cookies));
+        *active = Some(Active {
+            handle,
+            updates,
+            inbox,
+        });
+        publish(app, snapshot, view);
+    });
+    let _ = reply.send(result);
+    false
 }
 
 async fn try_exit(
