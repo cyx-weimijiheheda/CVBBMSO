@@ -37,7 +37,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    Capture, Clock, END_GRACE, Launch, Request, Runtime, Timing, launch,
+    Capture, Clock, END_GRACE, Launch, Runtime, Timing, launch,
     session::{Inbound, Liveness, MessageTiming},
 };
 use crate::{
@@ -258,7 +258,10 @@ impl Harness {
     }
 
     /// Provides direct access to an actor for tests that control its queues.
-    fn runtime(&mut self, journal: Journal) -> (Runtime<FakeCapture>, mpsc::Sender<Request>) {
+    fn runtime(
+        &mut self,
+        journal: Journal,
+    ) -> (Runtime<FakeCapture>, mpsc::Sender<super::Request>) {
         let state = journal.state();
         let (requests_tx, requests) = mpsc::channel(1);
         let (inbound_tx, inbound) = mpsc::channel(4);
