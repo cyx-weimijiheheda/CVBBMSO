@@ -4,7 +4,10 @@ use std::path::Path;
 
 use super::{ANCHOR, PFCTL, ROOT_RULE, verify_deployment};
 use crate::NetworkError;
-use crate::egress::{commands::Commands, state};
+use crate::egress::{
+    commands::{Commands, Diagnostic},
+    state,
+};
 
 const SYSTEM_CONFIG: &str = "/private/etc/pf.conf";
 const APPLE_CONFIG: &str = "/private/etc/pf.anchors/com.apple";
@@ -110,13 +113,28 @@ fn dummynet_matches(output: &str, expected: Option<&str>) -> bool {
     rules.eq(expected)
 }
 
+fn readback(commands: &dyn Commands, args: &[&str]) -> Result<String, NetworkError> {
+    // pfctl can exit successfully after a read ioctl fails. Quiet mode hides
+    // the ALTQ notice, while combined output keeps the ioctl diagnostic.
+    let args = ["-q"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
+    match commands.diagnostic(PFCTL, &args)? {
+        Diagnostic::Success(output) if !lines(&output).any(|line| line.starts_with("pfctl:")) => {
+            Ok(output)
+        }
+        _ => Err(NetworkError::Platform),
+    }
+}
+
 fn empty_sections(
     commands: &dyn Commands,
     anchor: &str,
     sections: &[&str],
 ) -> Result<bool, NetworkError> {
     for section in sections {
-        let output = commands.output(PFCTL, &["-a", anchor, "-s", section])?;
+        let output = readback(commands, &["-a", anchor, "-s", section])?;
         let empty = if *section == "dummynet" {
             dummynet_matches(&output, None)
         } else {
@@ -130,8 +148,8 @@ fn empty_sections(
 }
 
 fn apple_dispatch_is_idle(commands: &dyn Commands) -> Result<bool, NetworkError> {
-    let rules = commands.output(PFCTL, &["-a", "com.apple", "-s", "rules"])?;
-    let children = commands.output(PFCTL, &["-a", "com.apple", "-s", "Anchors"])?;
+    let rules = readback(commands, &["-a", "com.apple", "-s", "rules"])?;
+    let children = readback(commands, &["-a", "com.apple", "-s", "Anchors"])?;
     let expected_rules = APPLE_CHILDREN.map(|name| format!("anchor \"{name}/*\" all"));
     let absolute_rules = APPLE_CHILDREN.map(|name| format!("anchor \"com.apple/{name}/*\" all"));
     let absolute_children = APPLE_CHILDREN.map(|name| format!("com.apple/{name}"));
@@ -167,10 +185,10 @@ fn quiescent(
         .chain(todesk.then_some(TODESK_RULE))
         .chain(apple.then_some(LIVE_APPLE));
     let expected_nat = if apple { LIVE_NAT } else { &[] };
-    let status = commands.output(PFCTL, &["-s", "info"])?;
-    let references = commands.output(PFCTL, &["-s", "References"])?;
-    let rules = commands.output(PFCTL, &["-s", "rules"])?;
-    let anchors = commands.output(PFCTL, &["-s", "Anchors"])?;
+    let status = readback(commands, &["-s", "info"])?;
+    let references = readback(commands, &["-s", "References"])?;
+    let rules = readback(commands, &["-s", "rules"])?;
+    let anchors = readback(commands, &["-s", "Anchors"])?;
     let has_anchor = lines(&anchors).any(|name| name == ANCHOR);
     // A filter-only load keeps the vendor/Apple child rulesets in the kernel.
     // Other root anchors may be registered by system services. None are
@@ -203,19 +221,19 @@ fn quiescent(
         // stay in place, and install_with checks for bypass translations
         // in all anchors before enabling PF.
         || (!todesk
-            && (!lines(&commands.output(PFCTL, &["-s", "nat"])?).eq(expected_nat.iter().copied())
+            && (!lines(&readback(commands, &["-s", "nat"])?).eq(expected_nat.iter().copied())
                 || !dummynet_matches(
-                    &commands.output(PFCTL, &["-s", "dummynet"])?,
+                    &readback(commands, &["-s", "dummynet"])?,
                     apple.then_some(LIVE_DUMMYNET),
                 )
-                || !commands.output(PFCTL, &["-s", "Tables"])?.trim().is_empty()))
-        || !commands.output(PFCTL, &["-s", "states"])?.trim().is_empty()
+                || !readback(commands, &["-s", "Tables"])?.trim().is_empty()))
+        || !readback(commands, &["-s", "states"])?.trim().is_empty()
         || (baseline == Baseline::Boot && !apple_dispatch_is_idle(commands)?)
         || (has_anchor && !empty_sections(commands, ANCHOR, ANCHOR_SECTIONS)?)
     {
         return Ok(false);
     }
-    let interfaces = commands.output(PFCTL, &["-vv", "-s", "Interfaces"])?;
+    let interfaces = readback(commands, &["-vv", "-s", "Interfaces"])?;
     Ok(!lines(&interfaces).any(|line| {
         let mut words = line.split_ascii_whitespace();
         words.next().is_some_and(|name| name != "lo0") && words.any(|word| word == "(skip)")
@@ -327,37 +345,37 @@ mod tests {
 
     fn stock_with_anchors(recorder: &Recorder, entry: Option<&str>, anchors: &str) {
         recorder.reply(
-            &["-a", "com.apple", "-s", "rules"],
+            &["-q", "-a", "com.apple", "-s", "rules"],
             Ok("anchor \"200.AirDrop/*\" all\nanchor \"250.ApplicationFirewall/*\" all"),
         );
         recorder.reply(
-            &["-a", "com.apple", "-s", "Anchors"],
+            &["-q", "-a", "com.apple", "-s", "Anchors"],
             Ok("200.AirDrop\n250.ApplicationFirewall"),
         );
-        recorder.reply(&["-s", "info"], Ok("Status: Disabled for 0 days"));
-        recorder.reply(&["-s", "References"], Ok("No pf_enabled references"));
+        recorder.reply(&["-q", "-s", "info"], Ok("Status: Disabled for 0 days"));
+        recorder.reply(&["-q", "-s", "References"], Ok("No pf_enabled references"));
         let rules = if let Some(entry) = entry {
             format!("{LIVE_SCRUB}\n{entry}\n{LIVE_APPLE}\n")
         } else {
             format!("{LIVE_SCRUB}\n{LIVE_APPLE}\n")
         };
-        recorder.reply(&["-s", "rules"], Ok(&rules));
-        recorder.reply(&["-s", "Anchors"], Ok(anchors));
-        recorder.reply(&["-s", "nat"], Ok(&LIVE_NAT.join("\n")));
-        recorder.reply(&["-s", "dummynet"], Ok(LIVE_DUMMYNET));
+        recorder.reply(&["-q", "-s", "rules"], Ok(&rules));
+        recorder.reply(&["-q", "-s", "Anchors"], Ok(anchors));
+        recorder.reply(&["-q", "-s", "nat"], Ok(&LIVE_NAT.join("\n")));
+        recorder.reply(&["-q", "-s", "dummynet"], Ok(LIVE_DUMMYNET));
     }
 
     fn todesk(recorder: &Recorder, entry: Option<&str>) {
-        recorder.reply(&["-s", "info"], Ok("Status: Disabled for 0 days"));
-        recorder.reply(&["-s", "References"], Ok("No pf_enabled references"));
+        recorder.reply(&["-q", "-s", "info"], Ok("Status: Disabled for 0 days"));
+        recorder.reply(&["-q", "-s", "References"], Ok("No pf_enabled references"));
         let rules = [Some(LIVE_SCRUB), entry, Some(TODESK_RULE), Some(LIVE_APPLE)]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
             .join("\n");
-        recorder.reply(&["-s", "rules"], Ok(&rules));
+        recorder.reply(&["-q", "-s", "rules"], Ok(&rules));
         recorder.reply(
-            &["-s", "Anchors"],
+            &["-q", "-s", "Anchors"],
             Ok("  com.apple\n  com.apple.internet-sharing\n  com.cvbbmso.egress\n  com.todesk"),
         );
     }
@@ -365,7 +383,7 @@ mod tests {
     #[test]
     fn installs_and_restores_the_observed_todesk_filter() {
         let recorder = stock_disk();
-        recorder.reply(&["-s", "dummynet"], Err(NetworkError::Io));
+        recorder.reply(&["-q", "-s", "dummynet"], Err(NetworkError::Io));
         for _ in 0..4 {
             todesk(&recorder, None);
         }
@@ -385,7 +403,7 @@ mod tests {
         assert_eq!(restore(&recorder), Ok(()));
         assert!(recorder.contents(JOURNAL).is_none());
         assert!(!recorder.calls().iter().any(|call| matches!(
-            call, Call::Output(program, args) if program == PFCTL && args == &["-s", "dummynet"]
+            call, Call::Output(program, args) if program == PFCTL && args == &["-q", "-s", "dummynet"]
         )));
         assert_eq!(
             recorder
@@ -423,7 +441,7 @@ mod tests {
         for _ in 0..3 {
             todesk(&recorder, None);
         }
-        recorder.reply(&["-a", ANCHOR, "-s", "rules"], Ok("pass in all"));
+        recorder.reply(&["-q", "-a", ANCHOR, "-s", "rules"], Ok("pass in all"));
         assert_eq!(
             activate(&recorder),
             Err(NetworkError::MacosUnsupportedPfConfiguration)
@@ -452,7 +470,7 @@ mod tests {
     fn stops_on_host_changes_before_loading_and_keeps_recovery_evidence() {
         let recorder = stock_disk();
         stock(&recorder, None);
-        recorder.reply(&["-s", "info"], Ok("Status: Enabled"));
+        recorder.reply(&["-q", "-s", "info"], Ok("Status: Enabled"));
         assert_eq!(
             activate(&recorder),
             Err(NetworkError::MacosUnsupportedPfConfiguration)
@@ -554,7 +572,7 @@ mod tests {
     #[test]
     fn recovery_keeps_the_journal_when_main_dummynet_still_calls_the_project_anchor() {
         rejects_dummynet_reference(
-            &["-s", "dummynet"],
+            &["-q", "-s", "dummynet"],
             "DUMMYNET RULES:\ndummynet-anchor \"com.apple/*\" all\n\
              dummynet-anchor \"com.cvbbmso.egress\" all",
         );
@@ -564,25 +582,66 @@ mod tests {
     fn recovery_keeps_the_journal_when_apple_child_dummynet_calls_the_project_anchor() {
         for anchor in ["com.apple/200.AirDrop", "com.apple/250.ApplicationFirewall"] {
             rejects_dummynet_reference(
-                &["-a", anchor, "-s", "dummynet"],
+                &["-q", "-a", anchor, "-s", "dummynet"],
                 "dummynet-anchor \"/com.cvbbmso.egress\" all",
             );
         }
     }
 
     fn rejects_dummynet_reference(args: &[&str], rules: &str) {
+        let recorder = restored_stock_with_reply(args, rules);
+        assert_restore_rejected(&recorder, NetworkError::MacosUnsupportedPfConfiguration);
+    }
+
+    #[test]
+    fn successful_anchor_queries_with_ioctl_errors_do_not_finish_recovery() {
+        for (section, error) in [
+            (
+                "rules",
+                "pfctl: DIOCGETRULES: Operation not supported by device",
+            ),
+            (
+                "nat",
+                "pfctl: DIOCGETRULES: Operation not supported by device",
+            ),
+            (
+                "dummynet",
+                "pfctl: DIOCGETRULES: Operation not supported by device",
+            ),
+            ("Tables", "pfctl: Operation not supported by device."),
+            (
+                "Anchors",
+                "pfctl: DIOCGETRULESETS: Operation not supported by device",
+            ),
+        ] {
+            let recorder = restored_stock_with_reply(&["-q", "-a", ANCHOR, "-s", section], error);
+            assert_restore_rejected(&recorder, NetworkError::Platform);
+        }
+    }
+
+    #[test]
+    fn standard_main_dummynet_output_with_an_ioctl_error_does_not_finish_recovery() {
+        let recorder = restored_stock_with_reply(
+            &["-q", "-s", "dummynet"],
+            "DUMMYNET RULES:\ndummynet-anchor \"com.apple/*\" all\n\
+             pfctl: DIOCGETRULES: Operation not supported by device",
+        );
+        assert_restore_rejected(&recorder, NetworkError::Platform);
+    }
+
+    fn restored_stock_with_reply(args: &[&str], output: &str) -> Recorder {
         let recorder = stock_disk();
         recorder.write(JOURNAL, STOCK_FILTER).unwrap();
         recorder.write(FILTER_FILE, STOCK_FILTER).unwrap();
-        recorder.reply(args, Ok(rules));
+        recorder.reply(args, Ok(output));
         for _ in 0..3 {
             stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
         }
+        recorder
+    }
 
-        assert_eq!(
-            restore(&recorder),
-            Err(NetworkError::MacosUnsupportedPfConfiguration)
-        );
+    fn assert_restore_rejected(recorder: &Recorder, error: NetworkError) {
+        assert_eq!(restore(recorder), Err(error));
         assert_eq!(recorder.contents(JOURNAL).as_deref(), Some(STOCK_FILTER));
         assert_eq!(
             recorder.contents(FILTER_FILE).as_deref(),
@@ -604,7 +663,7 @@ mod tests {
         ] {
             let recorder = stock_disk();
             stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
-            recorder.reply(&["-a", ANCHOR, "-s", section], Ok(content));
+            recorder.reply(&["-q", "-a", ANCHOR, "-s", section], Ok(content));
             assert_eq!(
                 quiescent(&recorder, Baseline::Boot, None),
                 Ok(false),
@@ -618,7 +677,7 @@ mod tests {
             ("states", "all tcp 192.0.2.1:12345 -> 192.0.2.2:443"),
         ] {
             let recorder = stock_disk();
-            recorder.reply(&["-s", section], Ok(content));
+            recorder.reply(&["-q", "-s", section], Ok(content));
             stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
             assert_eq!(
                 quiescent(&recorder, Baseline::Boot, None),
@@ -633,7 +692,7 @@ mod tests {
 
         let recorder = stock_disk();
         recorder.reply(
-            &["-a", "com.apple", "-s", "Anchors"],
+            &["-q", "-a", "com.apple", "-s", "Anchors"],
             Ok("200.AirDrop\n250.ApplicationFirewall\nv6only"),
         );
         stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
@@ -744,10 +803,10 @@ mod tests {
         let recorder = stock_disk();
         stock(&recorder, None);
         recorder.reply(
-            &["-a", "com.apple/200.AirDrop", "-s", "rules"],
+            &["-q", "-a", "com.apple/200.AirDrop", "-s", "rules"],
             Ok("pass in on en0 all"),
         );
-        recorder.reply(&["-s", "info"], Ok("Status: Enabled"));
+        recorder.reply(&["-q", "-s", "info"], Ok("Status: Enabled"));
         assert_eq!(
             activate(&recorder),
             Err(NetworkError::MacosUnsupportedPfConfiguration)
@@ -759,14 +818,14 @@ mod tests {
     fn loads_only_the_cvbbmso_entry_in_an_empty_kernel() {
         let recorder = stock_disk();
         for _ in 0..4 {
-            recorder.reply(&["-s", "info"], Ok("Status: Disabled for 0 days"));
+            recorder.reply(&["-q", "-s", "info"], Ok("Status: Disabled for 0 days"));
         }
         for _ in 0..3 {
-            recorder.reply(&["-s", "rules"], Ok(""));
-            recorder.reply(&["-s", "Anchors"], Ok(ANCHOR));
+            recorder.reply(&["-q", "-s", "rules"], Ok(""));
+            recorder.reply(&["-q", "-s", "Anchors"], Ok(ANCHOR));
         }
-        recorder.reply(&["-s", "rules"], Ok(ROOT_RULE));
-        recorder.reply(&["-s", "Anchors"], Ok(ANCHOR));
+        recorder.reply(&["-q", "-s", "rules"], Ok(ROOT_RULE));
+        recorder.reply(&["-q", "-s", "Anchors"], Ok(ANCHOR));
         assert_eq!(activate(&recorder), Ok(()));
         assert_eq!(recorder.contents(JOURNAL).as_deref(), Some(""));
         assert_eq!(
