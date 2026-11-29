@@ -671,12 +671,15 @@ async fn start_fixture(
                         [(header::CACHE_CONTROL, "no-store")],
                         Html(
                             r#"<!doctype html><title>Fixture slow back</title>
+                            <img alt="">
                             <script>
+                                // A fresh document must request its own image even if Chromium
+                                // reuses the HTML response during a history traversal.
+                                document.images[0].src = '/slow-back-image?visit=' + crypto.randomUUID();
                                 const socketUrl = new URL('/slow-back-socket', location.href);
                                 socketUrl.protocol = 'ws:';
                                 window.fixtureSlowBackSocket = new WebSocket(socketUrl);
-                            </script>
-                            <img src="/slow-back-image" alt="">"#,
+                            </script>"#,
                         ),
                     )
                 }),
@@ -1196,10 +1199,11 @@ async fn check_slow_resource_back(
     oj.eval("location.assign('/slow-back')")?;
     wait_for_webview(
         oj,
-        "location.pathname === '/slow-back' && document.readyState === 'complete' && window.fixtureSlowBackSocket?.readyState === WebSocket.OPEN",
-        "initial slow-back page with an open socket",
+        "location.pathname === '/slow-back' && document.readyState === 'complete' && document.images[0]?.naturalWidth === 1 && window.fixtureSlowBackSocket?.readyState === WebSocket.OPEN",
+        "initial slow-back page with a loaded image and an open socket",
     )
     .await?;
+    let initial_image = evaluate(oj, "document.images[0].getAttribute('src')").await?;
     oj.eval("location.assign('/problems')")?;
     wait_for_webview(
         oj,
@@ -1213,20 +1217,22 @@ async fn check_slow_resource_back(
         if timeout(DEADLINE, gate.requested.notified()).await.is_err() {
             let page = evaluate(
                 oj,
-                "[location.pathname, document.readyState, performance.getEntriesByType('navigation')[0]?.type]",
+                "[location.pathname, document.readyState, performance.getEntriesByType('navigation')[0]?.type, document.images[0]?.getAttribute('src')]",
             )
             .await?;
             let feedback = evaluate(toolbar, "document.querySelector('[role=status]').textContent")
                 .await?;
             return Err(io::Error::other(format!(
-                "Returned page did not request the fixture image. Page: {page}. Toolbar: {feedback}"
+                "Returned page did not request a new fixture image. Initial image: {initial_image}. Page: {page}. Toolbar: {feedback}"
             ))
             .into());
         }
         wait_for_webview(
             oj,
-            "location.pathname === '/slow-back' && document.title === 'Fixture slow back' && document.readyState !== 'complete'",
-            "returned document with a blocked image",
+            &format!(
+                "location.pathname === '/slow-back' && document.title === 'Fixture slow back' && document.readyState !== 'complete' && document.images[0]?.getAttribute('src') && document.images[0].getAttribute('src') !== {initial_image}"
+            ),
+            "returned document with a new blocked image",
         )
         .await?;
         wait_for_webview(
@@ -1240,7 +1246,12 @@ async fn check_slow_resource_back(
     gate.hold.store(false, Ordering::Release);
     gate.release.notify_one();
     confirmed?;
-    wait_for_webview(oj, "document.readyState === 'complete'", "released image").await?;
+    wait_for_webview(
+        oj,
+        "document.readyState === 'complete' && document.images[0]?.naturalWidth === 1",
+        "released image",
+    )
+    .await?;
     println!("Windows Back reported success before the returned page's image finished.");
     Ok(())
 }
