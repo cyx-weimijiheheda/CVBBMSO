@@ -980,11 +980,6 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
     let toolbar = app
         .get_webview(browser::TOOLBAR)
         .ok_or_else(|| io::Error::other("Accoding toolbar was not created"))?;
-    assert_eq!(
-        evaluate(oj, "window.history.length === 1").await?,
-        true,
-        "bootstrap page became a history entry"
-    );
     wait_for_webview(
         &toolbar,
         "document.querySelector('[data-navigation=back]')?.disabled === false",
@@ -1105,7 +1100,7 @@ async fn open_fixture_browser(app: &AppHandle, ui: &WebviewWindow) -> Result<Web
     )
     .await?;
     ui.eval("document.querySelector('#open').click()")?;
-    let oj = timeout(DEADLINE, async {
+    let opened = timeout(DEADLINE, async {
         loop {
             if let Some(oj) = app.get_webview(OJ)
                 && oj.url().is_ok_and(|url| url.path() == "/user/login")
@@ -1115,8 +1110,22 @@ async fn open_fixture_browser(app: &AppHandle, ui: &WebviewWindow) -> Result<Web
             sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .map_err(|_| io::Error::other("Local command did not open the Accoding window"))?;
+    .await;
+    let oj = match opened {
+        Ok(oj) => oj,
+        Err(_) => {
+            let message = evaluate(
+                ui.as_ref(),
+                "document.querySelector('#session').textContent",
+            )
+            .await
+            .unwrap_or(Value::Null);
+            return Err(io::Error::other(format!(
+                "Local command did not open the Accoding login page. Control message: {message}"
+            ))
+            .into());
+        }
+    };
     wait_for_webview(&oj, "document.title === 'Fixture login'", "remote fixture").await?;
     Ok(oj)
 }

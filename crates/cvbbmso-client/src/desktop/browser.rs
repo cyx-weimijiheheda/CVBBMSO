@@ -1,14 +1,7 @@
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
-    time::Duration,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::{
-    LogicalPosition, LogicalSize, Rect, WebviewBuilder, Window,
-    webview::{NewWindowResponse, PageLoadEvent},
+    LogicalPosition, LogicalSize, Rect, WebviewBuilder, Window, webview::NewWindowResponse,
 };
 
 #[cfg(windows)]
@@ -63,26 +56,16 @@ fn initialize(window: &Window, app: &AppHandle, desktop: &Desktop) -> tauri::Res
             LogicalSize::new(size.width, TOOLBAR_HEIGHT),
         )?;
     }
-    let (loaded, wait_for_bootstrap) = mpsc::sync_channel(1);
-    let content = restricted_webview(app, desktop)?.on_page_load(move |_, page| {
-        if page.event() == PageLoadEvent::Finished && page.url().as_str() == BOOTSTRAP {
-            let _ = loaded.try_send(());
-        }
-    });
     let browser = window.add_child(
-        content,
+        restricted_webview(app, desktop)?,
         LogicalPosition::new(0.0, TOOLBAR_HEIGHT),
         LogicalSize::new(size.width, (size.height - TOOLBAR_HEIGHT).max(0.0)),
     )?;
-    wait_for_bootstrap
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(io::Error::other)?;
     #[cfg(windows)]
     platform::lock_down(&browser)?;
-
-    // Replace the bootstrap document so it is never a back-navigation entry.
-    let login = serde_json::to_string(desktop.login.as_str()).map_err(io::Error::other)?;
-    browser.eval(format!("window.location.replace({login})"))?;
+    // The empty startup document may not emit a page-load event. Navigate
+    // natively after the platform restrictions have been applied.
+    browser.navigate(desktop.login.clone())?;
     resize(window);
     show(&browser)
 }

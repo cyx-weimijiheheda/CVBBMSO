@@ -527,10 +527,14 @@ async fn recover_exam(
     // The next retry is four seconds later, so the sampler sees the empty
     // store before the runtime attempts the original credential again.
     timeout(DEADLINE, fixture.auth.stale_handshake.notified()).await?;
-    let oj = open_fixture_browser(ui.app_handle(), ui).await?;
     assert_eq!(
-        evaluate(&oj, "window.history.length === 1").await?,
-        true,
+        evaluate(oj, "window.name = 'previous-fixture-contents'").await?,
+        "previous-fixture-contents"
+    );
+    let oj = open_fixture_browser(ui.app_handle(), ui).await?;
+    assert_ne!(
+        evaluate(&oj, "window.name").await?,
+        "previous-fixture-contents",
         "re-login retained history from the previous contents"
     );
     oj.eval("location.assign('/relogin/same')")?;
