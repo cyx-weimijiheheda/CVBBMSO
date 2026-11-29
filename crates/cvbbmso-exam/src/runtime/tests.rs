@@ -528,7 +528,7 @@ async fn delayed_sync_cannot_extend_the_preexam_exit_window() {
         handle.try_shutdown().await,
         Err(ExamError::ReportingPending)
     ));
-    assert!(harness.script.calls().is_empty());
+    assert_eq!(harness.script.calls(), Vec::<&str>::new());
     handle.shutdown().await.unwrap();
     conn.closed().await;
 }

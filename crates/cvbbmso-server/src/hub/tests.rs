@@ -465,6 +465,7 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
     manager.handle_batch_completion(completion);
     admitted.await.unwrap();
 
+    time::pause();
     let slot = manager.students.get_mut(&student).unwrap();
     let current = slot.current.as_mut().unwrap();
     let until_deadline = Duration::from_secs(1);
@@ -498,7 +499,6 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
         () = std::future::ready(()) => {}
     }
 
-    time::pause();
     time::advance(until_deadline).await;
     time::resume();
     clock.store(start.unix_timestamp(), Ordering::Relaxed);
