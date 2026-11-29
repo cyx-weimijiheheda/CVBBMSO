@@ -11,7 +11,7 @@ const APPLE_CONFIG: &str = "/private/etc/pf.anchors/com.apple";
 const APPLE_SOURCE: &str = r#"anchor "200.AirDrop/*"
 anchor "250.ApplicationFirewall/*""#;
 const APPLE_CHILDREN: [&str; 2] = ["200.AirDrop", "250.ApplicationFirewall"];
-const PROJECT_SECTIONS: &[&str] = &["rules", "nat", "dummynet", "Tables", "Anchors"];
+const ANCHOR_SECTIONS: &[&str] = &["rules", "nat", "dummynet", "Tables", "Anchors"];
 const JOURNAL: &str = "/Library/Application Support/com.cvbbmso/managed-pf.v1";
 const FILTER_FILE: &str = "/Library/Application Support/com.cvbbmso/managed-filter.conf";
 const STOCK_SOURCE: &str = r#"scrub-anchor "com.apple/*"
@@ -42,6 +42,7 @@ const LIVE_NAT: &[&str] = &[
     "nat-anchor \"com.apple/*\" all",
     "rdr-anchor \"com.apple/*\" all",
 ];
+const LIVE_DUMMYNET: &str = "dummynet-anchor \"com.apple/*\" all";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Baseline {
@@ -66,7 +67,7 @@ impl Baseline {
 pub(super) fn authorize(commands: &dyn Commands) -> Result<(), NetworkError> {
     if verify_deployment(commands).is_ok() {
         // The dedicated anchor itself must be reserved even on managed hosts.
-        if empty_sections(commands, ANCHOR, PROJECT_SECTIONS)? {
+        if empty_sections(commands, ANCHOR, ANCHOR_SECTIONS)? {
             return Ok(());
         }
         return Err(NetworkError::MacosUnsupportedPfConfiguration);
@@ -101,6 +102,14 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().map(str::trim).filter(|line| !line.is_empty())
 }
 
+fn dummynet_matches(output: &str, expected: Option<&str>) -> bool {
+    let mut rules = lines(output).peekable();
+    if rules.peek() == Some(&"DUMMYNET RULES:") {
+        rules.next();
+    }
+    rules.eq(expected)
+}
+
 fn empty_sections(
     commands: &dyn Commands,
     anchor: &str,
@@ -108,9 +117,13 @@ fn empty_sections(
 ) -> Result<bool, NetworkError> {
     for section in sections {
         let output = commands.output(PFCTL, &["-a", anchor, "-s", section])?;
-        match (*section, output.trim()) {
-            (_, "") | ("dummynet", "DUMMYNET RULES:") => {}
-            _ => return Ok(false),
+        let empty = if *section == "dummynet" {
+            dummynet_matches(&output, None)
+        } else {
+            output.trim().is_empty()
+        };
+        if !empty {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -130,8 +143,10 @@ fn apple_dispatch_is_idle(commands: &dyn Commands) -> Result<bool, NetworkError>
     {
         return Ok(false);
     }
+    // The stock dummynet wildcard enters the direct children of com.apple.
+    // An anchor call in either child can name a ruleset outside com.apple.
     for name in absolute_children {
-        if !empty_sections(commands, &name, &["rules", "nat", "Tables", "Anchors"])? {
+        if !empty_sections(commands, &name, ANCHOR_SECTIONS)? {
             return Ok(false);
         }
     }
@@ -184,15 +199,19 @@ fn quiescent(
             .filter(|line| *line != "FILTER RULES:")
             .eq(expected_rules)
         || !expected_anchors
-        // ToDesk's filter contains no table references. Its existing NAT and
-        // tables stay in place, and install_with checks for bypass translations
+        // ToDesk's filter contains no table references. Other PF sections
+        // stay in place, and install_with checks for bypass translations
         // in all anchors before enabling PF.
         || (!todesk
             && (!lines(&commands.output(PFCTL, &["-s", "nat"])?).eq(expected_nat.iter().copied())
+                || !dummynet_matches(
+                    &commands.output(PFCTL, &["-s", "dummynet"])?,
+                    apple.then_some(LIVE_DUMMYNET),
+                )
                 || !commands.output(PFCTL, &["-s", "Tables"])?.trim().is_empty()))
         || !commands.output(PFCTL, &["-s", "states"])?.trim().is_empty()
         || (baseline == Baseline::Boot && !apple_dispatch_is_idle(commands)?)
-        || (has_anchor && !empty_sections(commands, ANCHOR, PROJECT_SECTIONS)?)
+        || (has_anchor && !empty_sections(commands, ANCHOR, ANCHOR_SECTIONS)?)
     {
         return Ok(false);
     }
@@ -325,6 +344,7 @@ mod tests {
         recorder.reply(&["-s", "rules"], Ok(&rules));
         recorder.reply(&["-s", "Anchors"], Ok(anchors));
         recorder.reply(&["-s", "nat"], Ok(&LIVE_NAT.join("\n")));
+        recorder.reply(&["-s", "dummynet"], Ok(LIVE_DUMMYNET));
     }
 
     fn todesk(recorder: &Recorder, entry: Option<&str>) {
@@ -345,6 +365,7 @@ mod tests {
     #[test]
     fn installs_and_restores_the_observed_todesk_filter() {
         let recorder = stock_disk();
+        recorder.reply(&["-s", "dummynet"], Err(NetworkError::Io));
         for _ in 0..4 {
             todesk(&recorder, None);
         }
@@ -363,6 +384,9 @@ mod tests {
         todesk(&recorder, None);
         assert_eq!(restore(&recorder), Ok(()));
         assert!(recorder.contents(JOURNAL).is_none());
+        assert!(!recorder.calls().iter().any(|call| matches!(
+            call, Call::Output(program, args) if program == PFCTL && args == &["-s", "dummynet"]
+        )));
         assert_eq!(
             recorder
                 .calls()
@@ -525,6 +549,48 @@ mod tests {
         );
         assert_eq!(restore(&recorder), Ok(()));
         assert_eq!(recorder.calls(), observed);
+    }
+
+    #[test]
+    fn recovery_keeps_the_journal_when_main_dummynet_still_calls_the_project_anchor() {
+        rejects_dummynet_reference(
+            &["-s", "dummynet"],
+            "DUMMYNET RULES:\ndummynet-anchor \"com.apple/*\" all\n\
+             dummynet-anchor \"com.cvbbmso.egress\" all",
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_the_journal_when_apple_child_dummynet_calls_the_project_anchor() {
+        for anchor in ["com.apple/200.AirDrop", "com.apple/250.ApplicationFirewall"] {
+            rejects_dummynet_reference(
+                &["-a", anchor, "-s", "dummynet"],
+                "dummynet-anchor \"/com.cvbbmso.egress\" all",
+            );
+        }
+    }
+
+    fn rejects_dummynet_reference(args: &[&str], rules: &str) {
+        let recorder = stock_disk();
+        recorder.write(JOURNAL, STOCK_FILTER).unwrap();
+        recorder.write(FILTER_FILE, STOCK_FILTER).unwrap();
+        recorder.reply(args, Ok(rules));
+        for _ in 0..3 {
+            stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
+        }
+
+        assert_eq!(
+            restore(&recorder),
+            Err(NetworkError::MacosUnsupportedPfConfiguration)
+        );
+        assert_eq!(recorder.contents(JOURNAL).as_deref(), Some(STOCK_FILTER));
+        assert_eq!(
+            recorder.contents(FILTER_FILE).as_deref(),
+            Some(STOCK_FILTER)
+        );
+        assert!(!recorder.calls().iter().any(|call| matches!(
+            call, Call::Run(program, args) if program == PFCTL && args.first().is_some_and(|arg| arg == "-R")
+        )));
     }
 
     #[test]
