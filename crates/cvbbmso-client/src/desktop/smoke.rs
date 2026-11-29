@@ -666,18 +666,27 @@ async fn start_fixture(
             .route(
                 "/slow-back",
                 get(|| async {
-                    // Explicitly opt in to unload so a fresh document is loaded on return.
+                    // An open socket keeps this no-store document out of the back/forward cache.
                     (
-                        [
-                            ("cache-control", "no-store"),
-                            ("permissions-policy", "unload=(self)"),
-                        ],
+                        [(header::CACHE_CONTROL, "no-store")],
                         Html(
                             r#"<!doctype html><title>Fixture slow back</title>
-                            <script>addEventListener('unload', () => {});</script>
+                            <script>
+                                const socketUrl = new URL('/slow-back-socket', location.href);
+                                socketUrl.protocol = 'ws:';
+                                window.fixtureSlowBackSocket = new WebSocket(socketUrl);
+                            </script>
                             <img src="/slow-back-image" alt="">"#,
                         ),
                     )
+                }),
+            )
+            .route(
+                "/slow-back-socket",
+                get(|upgrade: axum::extract::ws::WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(_)) = socket.recv().await {}
+                    })
                 }),
             )
             .route(
@@ -1187,8 +1196,8 @@ async fn check_slow_resource_back(
     oj.eval("location.assign('/slow-back')")?;
     wait_for_webview(
         oj,
-        "location.pathname === '/slow-back' && document.readyState === 'complete'",
-        "initial slow-back page",
+        "location.pathname === '/slow-back' && document.readyState === 'complete' && window.fixtureSlowBackSocket?.readyState === WebSocket.OPEN",
+        "initial slow-back page with an open socket",
     )
     .await?;
     oj.eval("location.assign('/problems')")?;
@@ -1201,9 +1210,19 @@ async fn check_slow_resource_back(
     gate.hold.store(true, Ordering::Release);
     let confirmed: Result<(), Error> = async {
         evaluate(toolbar, "(document.querySelector('[data-navigation=back]').click(), true)").await?;
-        timeout(DEADLINE, gate.requested.notified())
-            .await
-            .map_err(|_| io::Error::other("Returned page did not request the fixture image"))?;
+        if timeout(DEADLINE, gate.requested.notified()).await.is_err() {
+            let page = evaluate(
+                oj,
+                "[location.pathname, document.readyState, performance.getEntriesByType('navigation')[0]?.type]",
+            )
+            .await?;
+            let feedback = evaluate(toolbar, "document.querySelector('[role=status]').textContent")
+                .await?;
+            return Err(io::Error::other(format!(
+                "Returned page did not request the fixture image. Page: {page}. Toolbar: {feedback}"
+            ))
+            .into());
+        }
         wait_for_webview(
             oj,
             "location.pathname === '/slow-back' && document.title === 'Fixture slow back' && document.readyState !== 'complete'",
