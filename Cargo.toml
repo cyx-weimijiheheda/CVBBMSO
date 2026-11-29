@@ -76,9 +76,10 @@ tracing = { version = "0.1.44", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false }
 url = "2.5.9"
 uuid = { version = "1.11", default-features = false, features = ["serde"] }
-webview2-com = "0.38"
+# Match the WebView2 COM bindings exposed by Tauri's Windows webview.
+webview2-com = "0.39"
 windows = { version = "0.61", default-features = false }
-windows-core = "0.61"
+windows-core = "0.62"
 windows-sys = "0.61"
 wiremock = "0.6"
 zip = { version = "9.0", default-features = false }
