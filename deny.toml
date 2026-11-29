@@ -40,11 +40,11 @@ allow = [
 confidence-threshold = 0.9
 # Accept file-level copyleft for these specific transitive Tauri packages.
 exceptions = [
-    { name = "cssparser", version = "=0.36.0", allow = ["MPL-2.0"] },
-    { name = "cssparser-macros", version = "=0.6.1", allow = ["MPL-2.0"] },
+    { name = "cssparser", version = "=0.38.0", allow = ["MPL-2.0"] },
+    { name = "cssparser-macros", version = "=0.7.1", allow = ["MPL-2.0"] },
     { name = "dtoa-short", version = "=0.3.5", allow = ["MPL-2.0"] },
     { name = "option-ext", version = "=0.2.0", allow = ["MPL-2.0"] },
-    { name = "selectors", version = "=0.36.1", allow = ["MPL-2.0"] },
+    { name = "selectors", version = "=0.41.0", allow = ["MPL-2.0"] },
 ]
 # Workspace crates are unpublished, so they carry no public license expression.
 unused-allowed-license = "allow"
