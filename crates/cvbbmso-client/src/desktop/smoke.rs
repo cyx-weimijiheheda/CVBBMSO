@@ -138,8 +138,15 @@ pub(super) fn run(case: Case, exam_identity: Option<PathBuf>) -> tauri::Result<(
         .setup(move |app| {
             check_deployment(&data_dir)?;
             let requests = Arc::new(AtomicUsize::new(0));
-            let (fixture, foreign, hits) =
-                async_runtime::block_on(start_fixture(requests.clone()))?;
+            #[cfg(windows)]
+            let slow_back = Arc::new(SlowBack::default());
+            let (fixture, foreign, hits) = async_runtime::block_on(start_fixture(
+                requests.clone(),
+                #[cfg(windows)]
+                slow_back.clone(),
+            ))?;
+            #[cfg(windows)]
+            app.manage(slow_back);
             let (monitor, exam_connections) = if case.pauses_install() {
                 (Monitor::new(None), None)
             } else {
@@ -535,8 +542,17 @@ fn start_monitor(
     Ok((monitor, connections))
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct SlowBack {
+    hold: AtomicBool,
+    requested: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 async fn start_fixture(
     requests: Arc<AtomicUsize>,
+    #[cfg(windows)] slow_back: Arc<SlowBack>,
 ) -> io::Result<(SocketAddr, SocketAddr, Arc<AtomicUsize>)> {
     let fixture = TcpListener::bind(("127.0.0.1", 0)).await?;
     let foreign = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -644,6 +660,44 @@ async fn start_fixture(
             .route(
                 "/redirect",
                 get(move || async move { Redirect::temporary(&format!("http://{foreign_addr}/")) }),
+            );
+        #[cfg(windows)]
+        let router = router
+            .route(
+                "/slow-back",
+                get(|| async {
+                    // Explicitly opt in to unload so a fresh document is loaded on return.
+                    (
+                        [
+                            ("cache-control", "no-store"),
+                            ("permissions-policy", "unload=(self)"),
+                        ],
+                        Html(
+                            r#"<!doctype html><title>Fixture slow back</title>
+                            <script>addEventListener('unload', () => {});</script>
+                            <img src="/slow-back-image" alt="">"#,
+                        ),
+                    )
+                }),
+            )
+            .route(
+                "/slow-back-image",
+                get(move || {
+                    let slow_back = slow_back.clone();
+                    async move {
+                        if slow_back.hold.load(Ordering::Acquire) {
+                            slow_back.requested.notify_one();
+                            slow_back.release.notified().await;
+                        }
+                        (
+                            [
+                                (header::CACHE_CONTROL, "no-store"),
+                                (header::CONTENT_TYPE, "image/svg+xml"),
+                            ],
+                            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+                        )
+                    }
+                }),
             );
         axum::serve(fixture, router).await.unwrap();
     });
@@ -1118,6 +1172,57 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         "return to site home",
     )
     .await?;
+    #[cfg(windows)]
+    check_slow_resource_back(app, oj, &toolbar).await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn check_slow_resource_back(
+    app: &AppHandle,
+    oj: &Webview,
+    toolbar: &Webview,
+) -> Result<(), Error> {
+    let gate = app.state::<Arc<SlowBack>>();
+    oj.eval("location.assign('/slow-back')")?;
+    wait_for_webview(
+        oj,
+        "location.pathname === '/slow-back' && document.readyState === 'complete'",
+        "initial slow-back page",
+    )
+    .await?;
+    oj.eval("location.assign('/problems')")?;
+    wait_for_webview(
+        oj,
+        "document.title === 'Fixture problems'",
+        "page after slow-back",
+    )
+    .await?;
+    gate.hold.store(true, Ordering::Release);
+    let confirmed: Result<(), Error> = async {
+        evaluate(toolbar, "(document.querySelector('[data-navigation=back]').click(), true)").await?;
+        timeout(DEADLINE, gate.requested.notified())
+            .await
+            .map_err(|_| io::Error::other("Returned page did not request the fixture image"))?;
+        wait_for_webview(
+            oj,
+            "location.pathname === '/slow-back' && document.title === 'Fixture slow back' && document.readyState !== 'complete'",
+            "returned document with a blocked image",
+        )
+        .await?;
+        wait_for_webview(
+            toolbar,
+            "document.querySelector('[data-navigation=back]').disabled === false && document.querySelector('[role=status]').textContent === ''",
+            "successful return before the blocked image finishes",
+        )
+        .await
+    }
+    .await;
+    gate.hold.store(false, Ordering::Release);
+    gate.release.notify_one();
+    confirmed?;
+    wait_for_webview(oj, "document.readyState === 'complete'", "released image").await?;
+    println!("Windows Back reported success before the returned page's image finished.");
     Ok(())
 }
 

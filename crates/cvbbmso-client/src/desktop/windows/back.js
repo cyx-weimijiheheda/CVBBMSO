@@ -1,11 +1,10 @@
-(async ({ source, current_key, target, key }, timeout) => {
+(async ({ source, current_key, target, key }) => {
   const navigation = window.navigation;
   const current = navigation?.currentEntry;
   if (window.location.href !== source || (current?.key ?? null) !== current_key) {
     return 'failed';
   }
 
-  let timer;
   try {
     if (!navigation) {
       window.location.replace(target);
@@ -21,13 +20,9 @@
     }
     // A route handler can fail after commit, when the browser has already moved.
     void result.finished.catch(() => {});
-    return await Promise.race([
-      result.committed.then(() => 'committed', () => 'failed'),
-      new Promise(resolve => { timer = setTimeout(() => resolve('failed'), timeout); }),
-    ]);
+    await result.committed;
+    return 'committed';
   } catch {
     return 'failed';
-  } finally {
-    clearTimeout(timer);
   }
 })

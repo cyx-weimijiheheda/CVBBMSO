@@ -13,7 +13,7 @@ use windows_sys::Win32::Security::{
 
 #[path = "windows/back.rs"]
 mod back;
-pub(super) use back::go_back;
+pub(super) use back::{BackError, go_back};
 
 pub(super) fn is_elevated() -> bool {
     let mut sid = [0_u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];

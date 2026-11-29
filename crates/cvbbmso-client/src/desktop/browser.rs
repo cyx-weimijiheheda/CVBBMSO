@@ -192,9 +192,14 @@ pub(super) async fn navigate_accoding(
     let login = app.state::<Desktop>().login.clone();
     match action {
         #[cfg(windows)]
-        Navigation::Back => platform::go_back(&browser, &login)
-            .await
-            .map_err(|_| "无法返回上一页，请重试。"),
+        Navigation::Back => {
+            platform::go_back(&browser, &login)
+                .await
+                .map_err(|error| match error {
+                    platform::BackError::Failed(_) => "无法返回上一页，请重试。",
+                    platform::BackError::Unconfirmed => "暂未确认是否已返回，请查看当前页面。",
+                })
+        }
         #[cfg(target_os = "macos")]
         Navigation::Back => super::platform::go_back(&browser, login).map_err(|_| ERROR),
         Navigation::Reload => {
