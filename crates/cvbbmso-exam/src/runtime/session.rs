@@ -36,10 +36,16 @@ pub(super) enum Inbound {
     Message {
         generation: u64,
         message: ServerMessage,
-        received_at: Instant,
+        timing: MessageTiming,
     },
     /// The connection ended; `None` when its channels were closed normally.
     Closed(u64, Option<ExamError>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MessageTiming {
+    pub(super) received_at: Instant,
+    pub(super) since_hello: Duration,
 }
 
 /// Heartbeat cadence and the silence after which a connection counts as dead.
@@ -110,6 +116,7 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
     else {
         return Ok(());
     };
+    let hello_sent_at = Instant::now();
     send_message(socket, &hello, deadline).await?;
 
     let mut synced = false;
@@ -141,7 +148,11 @@ async fn drive<S: AsyncRead + AsyncWrite + Unpin>(
                         if synced {
                             deadline = seen + liveness.silence;
                         }
-                        let report = Inbound::Message { generation, message, received_at: seen };
+                        let timing = MessageTiming {
+                            received_at: seen,
+                            since_hello: seen - hello_sent_at,
+                        };
+                        let report = Inbound::Message { generation, message, timing };
                         if timeout_at(deadline, inbound.send(report))
                             .await.map_err(|_| ExamError::WebSocket(None))?.is_err()
                         {

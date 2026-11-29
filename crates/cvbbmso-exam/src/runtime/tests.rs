@@ -500,6 +500,40 @@ async fn connect_sends_hello_with_the_session_and_waits_for_sync() {
 }
 
 #[tokio::test]
+async fn delayed_sync_cannot_extend_the_preexam_exit_window() {
+    let mut harness = Harness::new().await;
+    let pending = harness.begin(ExamPhase::Scheduled).await;
+    let mut conn = harness.accept().await;
+    assert!(matches!(conn.recv().await, ClientMessage::Hello(_)));
+
+    let server_time = OffsetDateTime::UNIX_EPOCH;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+    conn.send(ServerMessage::Sync {
+        phase: ExamPhase::Scheduled,
+        server_time,
+        start_at: server_time + Duration::from_secs(5),
+        end_at: server_time + Duration::from_secs(60),
+        recording_policy: RecordingPolicy::new(30, 15).unwrap(),
+        ack_event_through: 0,
+    })
+    .await;
+    let handle = pending.await.unwrap().unwrap();
+    assert_eq!(
+        handle.subscribe().borrow().state.execution,
+        ExecutionState::Ready
+    );
+    assert!(matches!(
+        handle.try_shutdown().await,
+        Err(ExamError::ReportingPending)
+    ));
+    assert!(harness.script.calls().is_empty());
+    handle.shutdown().await.unwrap();
+    conn.closed().await;
+}
+
+#[tokio::test]
 async fn close_obeys_both_exam_boundaries_while_ready_and_reconnecting() {
     let mut harness = Harness::new().await;
     let pending = harness.begin(ExamPhase::Scheduled).await;
@@ -988,6 +1022,7 @@ async fn a_full_send_queue_cannot_hold_recording_past_the_offline_deadline() {
             at: Instant::now(),
             start_at: OffsetDateTime::UNIX_EPOCH,
             end_at: server_time - END_GRACE + Duration::from_secs(2),
+            start_uncertainty: time::Duration::ZERO,
             started_before_sync: false,
         }),
         command: None,
