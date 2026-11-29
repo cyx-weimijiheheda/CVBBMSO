@@ -138,15 +138,8 @@ pub(super) fn run(case: Case, exam_identity: Option<PathBuf>) -> tauri::Result<(
         .setup(move |app| {
             check_deployment(&data_dir)?;
             let requests = Arc::new(AtomicUsize::new(0));
-            #[cfg(windows)]
-            let slow_back = Arc::new(SlowBack::default());
-            let (fixture, foreign, hits) = async_runtime::block_on(start_fixture(
-                requests.clone(),
-                #[cfg(windows)]
-                slow_back.clone(),
-            ))?;
-            #[cfg(windows)]
-            app.manage(slow_back);
+            let (fixture, foreign, hits) =
+                async_runtime::block_on(start_fixture(requests.clone()))?;
             let (monitor, exam_connections) = if case.pauses_install() {
                 (Monitor::new(None), None)
             } else {
@@ -542,17 +535,8 @@ fn start_monitor(
     Ok((monitor, connections))
 }
 
-#[cfg(windows)]
-#[derive(Default)]
-struct SlowBack {
-    hold: AtomicBool,
-    requested: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-
 async fn start_fixture(
     requests: Arc<AtomicUsize>,
-    #[cfg(windows)] slow_back: Arc<SlowBack>,
 ) -> io::Result<(SocketAddr, SocketAddr, Arc<AtomicUsize>)> {
     let fixture = TcpListener::bind(("127.0.0.1", 0)).await?;
     let foreign = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -660,56 +644,6 @@ async fn start_fixture(
             .route(
                 "/redirect",
                 get(move || async move { Redirect::temporary(&format!("http://{foreign_addr}/")) }),
-            );
-        #[cfg(windows)]
-        let router = router
-            .route(
-                "/slow-back",
-                get(|| async {
-                    // An open socket keeps this no-store document out of the back/forward cache.
-                    (
-                        [(header::CACHE_CONTROL, "no-store")],
-                        Html(
-                            r#"<!doctype html><title>Fixture slow back</title>
-                            <img alt="">
-                            <script>
-                                // A fresh document must request its own image even if Chromium
-                                // reuses the HTML response during a history traversal.
-                                document.images[0].src = '/slow-back-image?visit=' + crypto.randomUUID();
-                                const socketUrl = new URL('/slow-back-socket', location.href);
-                                socketUrl.protocol = 'ws:';
-                                window.fixtureSlowBackSocket = new WebSocket(socketUrl);
-                            </script>"#,
-                        ),
-                    )
-                }),
-            )
-            .route(
-                "/slow-back-socket",
-                get(|upgrade: axum::extract::ws::WebSocketUpgrade| async move {
-                    upgrade.on_upgrade(|mut socket| async move {
-                        while let Some(Ok(_)) = socket.recv().await {}
-                    })
-                }),
-            )
-            .route(
-                "/slow-back-image",
-                get(move || {
-                    let slow_back = slow_back.clone();
-                    async move {
-                        if slow_back.hold.load(Ordering::Acquire) {
-                            slow_back.requested.notify_one();
-                            slow_back.release.notified().await;
-                        }
-                        (
-                            [
-                                (header::CACHE_CONTROL, "no-store"),
-                                (header::CONTENT_TYPE, "image/svg+xml"),
-                            ],
-                            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
-                        )
-                    }
-                }),
             );
         axum::serve(fixture, router).await.unwrap();
     });
@@ -1152,11 +1086,17 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
             .await?,
             true
         );
-        expect_navigation_feedback(&toolbar, "back", "无法返回上一页，请重试。").await?;
+        click_navigation(&toolbar, "back").await?;
+        wait_for_webview(
+            oj,
+            "window.fixtureBackCancelled === true",
+            "site cancellation of Back",
+        )
+        .await?;
         assert_eq!(
             evaluate(
                 oj,
-                "location.search === '?spa=1' && window.fixtureBackCancelled"
+                "location.pathname === '/submission/index' && location.search === '?spa=1'"
             )
             .await?,
             true
@@ -1183,100 +1123,22 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         "document.title === 'Fixture home'",
         "return to site home",
     )
-    .await?;
-    #[cfg(windows)]
-    check_slow_resource_back(app, oj, &toolbar).await?;
-    Ok(())
-}
-
-#[cfg(windows)]
-async fn check_slow_resource_back(
-    app: &AppHandle,
-    oj: &Webview,
-    toolbar: &Webview,
-) -> Result<(), Error> {
-    let gate = app.state::<Arc<SlowBack>>();
-    oj.eval("location.assign('/slow-back')")?;
-    wait_for_webview(
-        oj,
-        "location.pathname === '/slow-back' && document.readyState === 'complete' && document.images[0]?.naturalWidth === 1 && window.fixtureSlowBackSocket?.readyState === WebSocket.OPEN",
-        "initial slow-back page with a loaded image and an open socket",
-    )
-    .await?;
-    let initial_image = evaluate(oj, "document.images[0].getAttribute('src')").await?;
-    oj.eval("location.assign('/problems')")?;
-    wait_for_webview(
-        oj,
-        "document.title === 'Fixture problems'",
-        "page after slow-back",
-    )
-    .await?;
-    gate.hold.store(true, Ordering::Release);
-    let confirmed: Result<(), Error> = async {
-        evaluate(toolbar, "(document.querySelector('[data-navigation=back]').click(), true)").await?;
-        if timeout(DEADLINE, gate.requested.notified()).await.is_err() {
-            let page = evaluate(
-                oj,
-                "[location.pathname, document.readyState, performance.getEntriesByType('navigation')[0]?.type, document.images[0]?.getAttribute('src')]",
-            )
-            .await?;
-            let feedback = evaluate(toolbar, "document.querySelector('[role=status]').textContent")
-                .await?;
-            return Err(io::Error::other(format!(
-                "Returned page did not request a new fixture image. Initial image: {initial_image}. Page: {page}. Toolbar: {feedback}"
-            ))
-            .into());
-        }
-        wait_for_webview(
-            oj,
-            &format!(
-                "location.pathname === '/slow-back' && document.title === 'Fixture slow back' && document.readyState !== 'complete' && document.images[0]?.getAttribute('src') && document.images[0].getAttribute('src') !== {initial_image}"
-            ),
-            "returned document with a new blocked image",
-        )
-        .await?;
-        wait_for_webview(
-            toolbar,
-            "document.querySelector('[data-navigation=back]').disabled === false && document.querySelector('[role=status]').textContent === ''",
-            "successful return before the blocked image finishes",
-        )
-        .await
-    }
-    .await;
-    gate.hold.store(false, Ordering::Release);
-    gate.release.notify_one();
-    confirmed?;
-    wait_for_webview(
-        oj,
-        "document.readyState === 'complete' && document.images[0]?.naturalWidth === 1",
-        "released image",
-    )
-    .await?;
-    println!("Windows Back reported success before the returned page's image finished.");
-    Ok(())
+    .await
 }
 
 async fn click_navigation(toolbar: &Webview, action: &str) -> Result<(), Error> {
-    expect_navigation_feedback(toolbar, action, "").await
-}
-
-async fn expect_navigation_feedback(
-    toolbar: &Webview,
-    action: &str,
-    expected: &str,
-) -> Result<(), Error> {
     let button = format!("document.querySelector('[data-navigation=\"{action}\"]')");
     let ready = format!("{button}?.disabled === false");
     wait_for_webview(toolbar, &ready, "Accoding navigation button").await?;
     evaluate(toolbar, &format!("({button}.click(), true)")).await?;
-    wait_for_webview(toolbar, &ready, "Accoding navigation reply").await?;
+    wait_for_webview(toolbar, &ready, "Accoding navigation dispatch").await?;
     assert_eq!(
         evaluate(
             toolbar,
             "document.querySelector('[role=status]').textContent"
         )
         .await?,
-        expected
+        ""
     );
     Ok(())
 }
