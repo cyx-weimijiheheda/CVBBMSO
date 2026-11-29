@@ -2,12 +2,9 @@
 
 use std::path::Path;
 
-use super::{ANCHOR, PFCTL, ROOT_RULE, verify_deployment};
+use super::{ANCHOR, PFCTL, ROOT_RULE, readback, verify_deployment};
 use crate::NetworkError;
-use crate::egress::{
-    commands::{Commands, Diagnostic},
-    state,
-};
+use crate::egress::{commands::Commands, state};
 
 const SYSTEM_CONFIG: &str = "/private/etc/pf.conf";
 const APPLE_CONFIG: &str = "/private/etc/pf.anchors/com.apple";
@@ -111,21 +108,6 @@ fn dummynet_matches(output: &str, expected: Option<&str>) -> bool {
         rules.next();
     }
     rules.eq(expected)
-}
-
-fn readback(commands: &dyn Commands, args: &[&str]) -> Result<String, NetworkError> {
-    // pfctl can exit successfully after a read ioctl fails. Quiet mode hides
-    // the ALTQ notice, while combined output keeps the ioctl diagnostic.
-    let args = ["-q"]
-        .into_iter()
-        .chain(args.iter().copied())
-        .collect::<Vec<_>>();
-    match commands.diagnostic(PFCTL, &args)? {
-        Diagnostic::Success(output) if !lines(&output).any(|line| line.starts_with("pfctl:")) => {
-            Ok(output)
-        }
-        _ => Err(NetworkError::Platform),
-    }
 }
 
 fn empty_sections(
@@ -510,7 +492,7 @@ mod tests {
         state::write(&recorder, &GuardState::new(1234, Some(generation))).unwrap();
         recorder.write(JOURNAL, STOCK_FILTER).unwrap();
         recorder.write(FILTER_FILE, MANAGED_FILTER).unwrap();
-        recorder.reply(&["-s", "Anchors"], Ok(RETAINED_ANCHOR));
+        recorder.reply(&["-q", "-s", "Anchors"], Ok(RETAINED_ANCHOR));
         for _ in 0..3 {
             stock(&recorder, Some(ROOT_RULE));
         }
@@ -550,7 +532,7 @@ mod tests {
         recorder.write(definition, "old definition").unwrap();
         recorder.write(JOURNAL, STOCK_FILTER).unwrap();
         recorder.write(FILTER_FILE, STOCK_FILTER).unwrap();
-        recorder.reply(&["-s", "Anchors"], Ok(RETAINED_ANCHOR));
+        recorder.reply(&["-q", "-s", "Anchors"], Ok(RETAINED_ANCHOR));
         stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
 
         assert_eq!(recover(&recorder), Ok(()));
@@ -716,7 +698,7 @@ mod tests {
             )
             .unwrap();
 
-        recorder.reply(&["-s", "Anchors"], Ok(ANCHOR));
+        recorder.reply(&["-q", "-s", "Anchors"], Ok(ANCHOR));
         for _ in 0..3 {
             stock(&recorder, Some("pass in all"));
         }
@@ -737,7 +719,7 @@ mod tests {
         assert_eq!(owner.generation, None);
         assert_eq!(Job::pending(&recorder).unwrap(), None);
 
-        recorder.reply(&["-s", "Anchors"], Ok(ANCHOR));
+        recorder.reply(&["-q", "-s", "Anchors"], Ok(ANCHOR));
         for _ in 0..3 {
             stock(&recorder, Some(LEGACY_ROOT_RULE));
         }

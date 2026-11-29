@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::NetworkError;
 use crate::egress::backend::{GuardBackend, InstallResult};
-use crate::egress::commands::{CAPTURE_PID, CAPTURE_PID_DIGITS, Commands};
+use crate::egress::commands::{CAPTURE_PID, CAPTURE_PID_DIGITS, Commands, Diagnostic};
 use crate::egress::{policy::Plan, state};
 
 mod lifecycle;
@@ -349,17 +349,44 @@ fn capture_stopped_before_exec(contents: &str) -> bool {
         })
 }
 
+fn readback(commands: &dyn Commands, args: &[&str]) -> Result<String, NetworkError> {
+    // pfctl can exit successfully after a read ioctl fails. Quiet mode hides
+    // the ALTQ notice, while combined output keeps the ioctl diagnostic.
+    let args = ["-q"]
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
+    match commands.diagnostic(PFCTL, &args)? {
+        Diagnostic::Success(output)
+            if !output
+                .lines()
+                .any(|line| line.trim_start().starts_with("pfctl:")) =>
+        {
+            Ok(output)
+        }
+        _ => Err(NetworkError::Platform),
+    }
+}
+
 fn recover_with(commands: &dyn Commands) -> Result<(), NetworkError> {
-    let live = commands.output(PFCTL, &["-a", ANCHOR, "-s", "rules"])?;
-    let tables = commands.output(PFCTL, &["-a", ANCHOR, "-s", "Tables"])?;
-    if !live.trim().is_empty() || !tables.trim().is_empty() {
+    // After reboot or partial cleanup an anchor may be missing even though
+    // its recovery records remain. Only a successful listing proves absence.
+    let anchors = readback(commands, &["-s", "Anchors"])?;
+    let (has_rules, has_tables) = if anchors.lines().any(|line| line.trim() == ANCHOR) {
+        let rules = readback(commands, &["-a", ANCHOR, "-s", "rules"])?;
+        let tables = readback(commands, &["-a", ANCHOR, "-s", "Tables"])?;
+        (!rules.trim().is_empty(), !tables.trim().is_empty())
+    } else {
+        (false, false)
+    };
+    if has_rules || has_tables {
         // A load always writes the protected journal before changing PF.
         // Existing rules without that journal cannot be attributed to us.
         commands.read(RULES)?.ok_or(NetworkError::Platform)?;
-        if !live.trim().is_empty() {
+        if has_rules {
             commands.run(PFCTL, &["-a", ANCHOR, "-F", "rules"])?;
         }
-        if !tables.trim().is_empty() {
+        if has_tables {
             commands.run(PFCTL, &["-a", ANCHOR, "-F", "Tables"])?;
         }
     }
@@ -675,8 +702,11 @@ fn local_addresses() -> Result<Vec<IpAddr>, NetworkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::egress::cleanup::Job;
     use crate::egress::commands::testing::{Call, Recorder};
     use crate::egress::policy::{Service, Target, Transport};
+    use crate::egress::session::HELPER;
+    use crate::egress::state::{Generation, GuardState};
 
     const PF_CONF: &str = "/etc/pf.conf";
     const BASE: &str = "# on-disk PF configuration\nanchor \"com.cvbbmso.egress\"\n";
@@ -696,6 +726,9 @@ mod tests {
     const LIVE: &[&str] = &["-a", ANCHOR, "-s", "rules"];
     const ROOT: &[&str] = &["-s", "rules"];
     const TABLES: &[&str] = &["-a", ANCHOR, "-s", "Tables"];
+    const RECOVERY_ANCHORS: &[&str] = &["-q", "-s", "Anchors"];
+    const RECOVERY_RULES: &[&str] = &["-q", "-a", ANCHOR, "-s", "rules"];
+    const RECOVERY_TABLES: &[&str] = &["-q", "-a", ANCHOR, "-s", "Tables"];
     const NO_REFERENCES: &str = "No pf starter references held\n";
     const PROJECT_REFERENCE: &str = concat!(
         "TOKENS:\nPID Process Name TOKEN TIMESTAMP\n",
@@ -788,7 +821,8 @@ mod tests {
             Some(NetworkError::Platform)
         );
 
-        recorder.reply(LIVE, Ok(BOTH));
+        recorder.reply(RECOVERY_ANCHORS, Ok(ANCHOR));
+        recorder.reply(RECOVERY_RULES, Ok(BOTH));
         recorder.reply(REFERENCES, Ok(PROJECT_REFERENCE));
         lifecycle::recover(&recorder).unwrap();
         assert_only_own_mutations(&recorder);
@@ -800,6 +834,122 @@ mod tests {
                 .calls()
                 .contains(&Call::Run(PFCTL.to_owned(), vec!["-X".into(), "42".into()]))
         );
+    }
+
+    #[test]
+    fn recovery_keeps_the_job_and_pf_records_until_all_anchor_reads_succeed() {
+        for (query, error) in [
+            (
+                RECOVERY_ANCHORS,
+                "pfctl: DIOCGETRULESETS: Input/output error",
+            ),
+            (RECOVERY_RULES, "pfctl: DIOCGETRULES: Input/output error"),
+            (RECOVERY_TABLES, "pfctl: Input/output error."),
+        ] {
+            let recorder = Recorder::with_file(PF_CONF, BASE);
+            let generation = Generation::allocate(&recorder).unwrap();
+            let job = Job::Lease(generation.clone());
+            let label = format!("com.cvbbmso.egress-cleanup.v2.{}", generation.as_str());
+            let definition = format!("/Library/LaunchDaemons/{label}.plist");
+            Job::schedule(&recorder, &generation, HELPER).unwrap();
+            let scheduled = recorder.contents(&definition).unwrap();
+            state::write(&recorder, &GuardState::new(1234, Some(generation.clone()))).unwrap();
+            recorder.write(RULES, BOTH).unwrap();
+            recorder.write(TOKEN, "Token : 42\n").unwrap();
+            recorder.reply(REFERENCES, Ok(BOTH_REFERENCES));
+            assert!(!managed_pf::has_journal(&recorder).unwrap());
+            recorder.calls.borrow_mut().clear();
+
+            if query != RECOVERY_ANCHORS {
+                recorder.reply(RECOVERY_ANCHORS, Ok(ANCHOR));
+            }
+            if query == RECOVERY_TABLES {
+                recorder.reply(RECOVERY_RULES, Ok(BOTH));
+            }
+            // A successful exit with only stderr in the merged readback.
+            recorder.reply(query, Ok(error));
+            assert_eq!(
+                lifecycle::recover_job(&recorder, &job),
+                Err(NetworkError::Platform),
+                "{query:?}"
+            );
+            assert_eq!(recorder.contents(RULES).as_deref(), Some(BOTH));
+            assert_eq!(recorder.contents(TOKEN).as_deref(), Some("Token : 42\n"));
+            assert!(recorder.contents(ENABLE_RELEASING).is_none());
+            assert_eq!(
+                recorder.contents(&definition).as_deref(),
+                Some(scheduled.as_str())
+            );
+            assert_eq!(
+                state::read(&recorder).unwrap().unwrap().generation,
+                Some(generation)
+            );
+            assert!(Job::pending(&recorder).unwrap().is_none());
+            assert!(
+                recorder
+                    .calls()
+                    .iter()
+                    .all(|call| matches!(call, Call::Output(..)))
+            );
+
+            recorder.reply(RECOVERY_ANCHORS, Ok(ANCHOR));
+            recorder.reply(RECOVERY_RULES, Ok(BOTH));
+            recorder.reply(RECOVERY_TABLES, Ok("cvbbmso_destinations\n"));
+            assert_eq!(lifecycle::recover_job(&recorder, &job), Ok(()));
+            assert!(recorder.contents(RULES).is_none());
+            assert!(recorder.contents(TOKEN).is_none());
+            assert!(recorder.contents(ENABLE_RELEASING).is_none());
+            assert!(recorder.contents(&definition).is_none());
+            assert!(state::read(&recorder).unwrap().is_none());
+            assert!(Job::pending(&recorder).unwrap().is_none());
+            assert_eq!(recorder.contents(PF_CONF).as_deref(), Some(BASE));
+            for expected in [
+                &["-a", ANCHOR, "-F", "rules"][..],
+                &["-a", ANCHOR, "-F", "Tables"][..],
+                &["-X", "42"][..],
+            ] {
+                assert!(recorder.calls().iter().any(|call| matches!(call,
+                    Call::Run(program, args) if program == PFCTL && args.iter().map(String::as_str).eq(expected.iter().copied())
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_clears_leftover_records_without_reading_a_confirmed_missing_anchor() {
+        for (rules, reference) in [(false, false), (true, false), (false, true)] {
+            let recorder = Recorder::default();
+            state::write(&recorder, &GuardState::new(1234, None)).unwrap();
+            if rules {
+                recorder.write(RULES, BOTH).unwrap();
+            }
+            if reference {
+                recorder.write(TOKEN, "Token : 42\n").unwrap();
+                recorder.reply(REFERENCES, Ok(BOTH_REFERENCES));
+            }
+            recorder.reply(RECOVERY_ANCHORS, Ok("  com.apple\n"));
+            recorder.reply(
+                RECOVERY_RULES,
+                Ok("pfctl: DIOCGETRULES: No such file or directory"),
+            );
+            recorder.reply(RECOVERY_TABLES, Ok("pfctl: No such file or directory."));
+
+            assert_eq!(lifecycle::recover_job(&recorder, &Job::Legacy), Ok(()));
+            assert!(state::read(&recorder).unwrap().is_none());
+            assert!(recorder.contents(RULES).is_none());
+            assert!(recorder.contents(TOKEN).is_none());
+            assert!(recorder.contents(ENABLE_RELEASING).is_none());
+            assert!(!recorder.calls().iter().any(|call| matches!(call,
+                Call::Output(program, args) | Call::Run(program, args)
+                if program == PFCTL && args.iter().any(|arg| arg == "-a")
+            )));
+            assert_eq!(
+                recorder.calls().iter().any(|call| matches!(call,
+                    Call::Run(program, args) if program == PFCTL && args == &["-X", "42"]
+                )),
+                reference
+            );
+        }
     }
 
     #[test]
@@ -825,10 +975,13 @@ mod tests {
             assert!(!has_enable_record(&recorder).unwrap());
             assert_eq!(
                 &recorder.calls()[start..],
-                [LIVE, TABLES].map(|args| Call::Output(
+                [Call::Output(
                     PFCTL.to_owned(),
-                    args.iter().map(|arg| (*arg).to_owned()).collect()
-                ))
+                    RECOVERY_ANCHORS
+                        .iter()
+                        .map(|arg| (*arg).to_owned())
+                        .collect(),
+                )]
             );
 
             recorder.reply(REFERENCES, Ok(BOTH_REFERENCES));
@@ -1388,7 +1541,8 @@ mod tests {
     #[test]
     fn recovery_preserves_an_anchor_without_a_project_journal() {
         let recorder = Recorder::with_file(PF_CONF, BASE);
-        recorder.reply(LIVE, Ok("pass out all"));
+        recorder.reply(RECOVERY_ANCHORS, Ok(ANCHOR));
+        recorder.reply(RECOVERY_RULES, Ok("pass out all"));
         assert_eq!(recover_with(&recorder), Err(NetworkError::Platform));
         assert_eq!(recorder.contents(PF_CONF).as_deref(), Some(BASE));
         assert!(

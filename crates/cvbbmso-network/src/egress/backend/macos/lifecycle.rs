@@ -14,8 +14,8 @@ use crate::egress::session::{HELPER, check_helper};
 use crate::egress::state::{self, Generation, GuardState};
 
 use super::{
-    ANCHOR, PFCTL, PfGuard, RULES, TOKEN, has_enable_record, install_with, local_addresses,
-    managed_pf, recover_with,
+    PfGuard, RULES, TOKEN, has_enable_record, install_with, local_addresses, managed_pf,
+    recover_with,
 };
 
 const CAPABILITIES: &str = "--capabilities";
@@ -111,15 +111,7 @@ pub(super) fn recover(commands: &dyn Commands) -> Result<(), NetworkError> {
 }
 
 pub(super) fn recover_job(commands: &dyn Commands, job: &Job) -> Result<(), NetworkError> {
-    // An interrupted managed setup can have an owner before any anchor exists.
-    if has_guard_records(commands)?
-        || commands
-            .output(PFCTL, &["-s", "Anchors"])?
-            .lines()
-            .any(|line| line.trim() == ANCHOR)
-    {
-        recover_with(commands)?;
-    }
+    recover_with(commands)?;
     managed_pf::restore(commands)?;
     job.record_cleanup(commands)?;
     state::remove(commands)?;
@@ -328,7 +320,7 @@ fn control_pipe_closed() -> Result<bool, NetworkError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::egress::backend::macos::{ENABLE_BASELINE, ENABLE_CAPTURE};
+    use crate::egress::backend::macos::{ANCHOR, ENABLE_BASELINE, ENABLE_CAPTURE, PFCTL};
     use crate::egress::commands::testing::{Call, Recorder};
 
     const DOMAIN: &str = "system/com.cvbbmso.egress-cleanup";
