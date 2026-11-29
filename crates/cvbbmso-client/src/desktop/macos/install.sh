@@ -48,7 +48,6 @@ if [[ -e $installed_app || -L $installed_app ]]; then
     if [[ $previous_cdhash == "$expected_cdhash" ]]; then
         exec "$helper" launch
     fi
-    "$helper" recover
 fi
 
 # The installed helper uses the same lock for launches and recovery.
@@ -98,6 +97,10 @@ if [[ -n $previous_cdhash ]]; then
 fi
 /bin/mv -- "$staged" "$installed_app"
 "$helper" status
+if [[ -n $previous_cdhash ]]; then
+    # The replacement recovers the old state while the installer still holds fd 9.
+    "$helper" --recover-installed
+fi
 replacing=false
 cleanup
 trap - EXIT HUP INT TERM
