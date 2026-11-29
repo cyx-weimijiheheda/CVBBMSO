@@ -1158,7 +1158,7 @@ async fn check_exam_refresh(ui: &WebviewWindow, oj: &Webview, base: &Url) -> Res
         refresh_exams(ui, status, None).await?;
 
         oj.navigate(base.join("rotate")?)?;
-        wait_for(
+        wait_for_webview(
             oj,
             "document.title === 'Fixture updated'",
             "restored enrollment session",
