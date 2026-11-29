@@ -95,6 +95,12 @@ pub(crate) struct ObservedEnd {
     error: Option<SocketError>,
 }
 
+impl ObservedEnd {
+    fn is_clean_close(&self) -> bool {
+        self.observation.reason == DisconnectReason::Closed && self.error.is_none()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EndObservation {
     reason: DisconnectReason,
@@ -1662,11 +1668,21 @@ impl Manager {
             return slot.pending.pop_front();
         }
         if let Some(current) = &slot.current
-            && let Some(end) = current.observed_transport_end().cloned()
+            && let Some(end) = current.observed_transport_end()
         {
-            // The socket may publish its end before its mailbox request reaches the Hub.
-            let connection = current.connection;
-            self.begin_end_observed(connection, end);
+            if end.is_clean_close() {
+                if !slot.closing {
+                    // Earlier reliable requests may still be in the mailbox ahead of End.
+                    if let Some((timer_id, _)) = slot.waiting_retry.take() {
+                        self.retry_timers.retain(|(_, id), _| *id != timer_id);
+                    }
+                    return None;
+                }
+            } else {
+                let connection = current.connection;
+                let end = end.clone();
+                self.begin_end_observed(connection, end);
+            }
         }
         let slot = self.students.get_mut(&student)?;
         if slot.is_busy() {
@@ -1836,9 +1852,12 @@ impl Manager {
             return None;
         }
         if attempt > 1
-            && let Some(end) = current.observed_transport_end().cloned()
+            && let Some(end) = current.observed_transport_end()
         {
-            self.begin_end_observed(connection, end);
+            if !end.is_clean_close() {
+                let end = end.clone();
+                self.begin_end_observed(connection, end);
+            }
             return None;
         }
         if !current.backpressure_paused && Instant::now() >= current.deadline {
@@ -2454,8 +2473,11 @@ impl Manager {
             return;
         };
         if error.is_storage_busy() && !slot.closing && !self.shutting_down {
-            if let Some(end) = current.observed_transport_end().cloned() {
-                self.begin_end_observed(connection, end);
+            if let Some(end) = current.observed_transport_end() {
+                if !end.is_clean_close() {
+                    let end = end.clone();
+                    self.begin_end_observed(connection, end);
+                }
                 return;
             }
             let now = Instant::now();
@@ -2515,6 +2537,14 @@ impl Manager {
                 continue;
             };
             if current.connection.id != waiting.connection.id {
+                continue;
+            }
+            if let Some(end) = current.observed_transport_end() {
+                if !end.is_clean_close() {
+                    let end = end.clone();
+                    self.begin_end_observed(waiting.connection, end);
+                }
+                self.mark_ready(student);
                 continue;
             }
             if !current.backpressure_paused && now >= current.deadline {

@@ -460,9 +460,7 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
     let (connection, _frames, closed, admitted) = connect_test_student(&hub, student).await;
     let request = manager.requests.recv().await.unwrap();
     manager.handle_request(request);
-    manager.pump_writer();
-    let completion = manager.completions.recv().await.unwrap();
-    manager.handle_batch_completion(completion);
+    finish_next_student_write(&mut manager).await;
     admitted.await.unwrap();
 
     time::pause();
@@ -504,22 +502,30 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
     clock.store(start.unix_timestamp(), Ordering::Relaxed);
     manager.fire_due_retries();
     manager.pump_writer();
-    let completion = manager.completions.recv().await.unwrap();
-    manager.handle_batch_completion(completion);
+    assert!(
+        manager.in_flight_ops.is_empty(),
+        "wait for the socket's End"
+    );
+    assert!(!manager.students[&student].closing);
+    assert!(manager.students[&student].waiting_retry.is_none());
+
+    assert!(matches!(
+        manager.requests.try_recv(),
+        Ok(Request::ScheduleTick)
+    ));
+    let request = tokio::select! {
+        request = manager.requests.recv() => request.unwrap(),
+        () = &mut session => panic!("the socket should wait for the Hub to close it"),
+    };
+    manager.handle_request(request);
+    finish_next_student_write(&mut manager).await;
+    session.await;
     assert!(
         manager
             .students
             .get(&student)
             .is_none_or(|slot| slot.current.is_none())
     );
-
-    assert!(matches!(
-        manager.requests.try_recv(),
-        Ok(Request::ScheduleTick)
-    ));
-    session.await;
-    let request = manager.requests.try_recv().unwrap();
-    manager.handle_request(request);
     let admin = exam.admin();
     let stored = admin
         .execute(
@@ -532,20 +538,8 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
         .await
         .unwrap();
     assert!(matches!(stored, AdminOutput::Student(row) if !row.connected));
-    let recorded = admin
-        .execute(
-            "staff".into(),
-            AdminOperation::IncidentsList {
-                exam_id: student.exam_id,
-                oj_user_id: Some(student.oj_user_id),
-                kind: None,
-                since: None,
-                until: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(matches!(recorded, AdminOutput::Incidents(rows) if rows.is_empty()));
+    let rows = student_incidents(&exam, student).await;
+    assert!(rows.is_empty(), "{rows:?}");
 }
 
 async fn finish_next_student_write(manager: &mut Manager) {
@@ -622,14 +616,23 @@ async fn replacement_settles_the_earlier_socket_close_and_preserves_queued_event
             .transport_end;
         let end = hub.observe_end(DisconnectReason::Closed, None);
         transport_end.record(&end);
-        hub.end_observed(previous, end).await;
+        hub.end_observed(previous, end.clone()).await;
 
         clock.store(start.unix_timestamp(), Ordering::Relaxed);
-        let requests = if end_already_consumed { 3 } else { 2 };
-        for _ in 0..requests {
+        for _ in 0..2 {
             let request = manager.requests.try_recv().unwrap();
             manager.handle_request(request);
+            if !end_already_consumed {
+                manager.pump_writer();
+                assert!(
+                    manager.in_flight_ops.is_empty(),
+                    "wait for the socket's End"
+                );
+                assert!(!manager.students[&student].closing);
+            }
         }
+        let request = manager.requests.try_recv().unwrap();
+        manager.handle_request(request);
         // The old event and disconnect both commit before the replacement.
         for _ in 0..3 {
             finish_next_student_write(&mut manager).await;
@@ -646,10 +649,10 @@ async fn replacement_settles_the_earlier_socket_close_and_preserves_queued_event
             },
         ));
 
-        if !end_already_consumed {
-            let late_end = manager.requests.try_recv().unwrap();
-            manager.handle_request(late_end);
-        }
+        manager.handle_request(Request::End {
+            connection: previous,
+            end,
+        });
         manager.pump_writer();
         assert!(manager.in_flight_ops.is_empty());
         assert_eq!(
