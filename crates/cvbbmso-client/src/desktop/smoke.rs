@@ -995,18 +995,15 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         "toolbar IPC isolation",
     )
     .await?;
-    #[cfg(windows)]
-    {
-        toolbar.eval(
-            "window.loginBack = null; window.__TAURI__.core.invoke('navigate_accoding', { action: 'back' }).then(result => { window.loginBack = result; });",
-        )?;
-        wait_for_webview(
-            &toolbar,
-            "window.loginBack === 'unchanged'",
-            "login back no-op",
+    click_navigation(&toolbar, "back").await?;
+    assert_eq!(
+        evaluate(
+            oj,
+            "location.pathname === '/user/login' && document.title === 'Fixture login'"
         )
-        .await?;
-    }
+        .await?,
+        true
+    );
 
     oj.eval("location.assign('/submission/index')")?;
     wait_for_webview(

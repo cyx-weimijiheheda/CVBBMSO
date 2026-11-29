@@ -32,7 +32,7 @@
 | `admission_status` | `{ retry: bool }` | `{ status, reason? }` | 读取正式准入状态，或重试可恢复的失败。仅本地控制窗可调用 |
 | `admission-status` 事件 | 无 | `{ status, reason? }` | 定向通知本地控制窗正式准入状态变化 |
 | `authorize_macos_egress` | 无 | `()` | macOS 引导窗口发起一次系统管理员授权。同一进程只允许一个在途请求。取消或失败由 `admission-status` 报告。窗口或状态不符合要求时返回 `authorization_unavailable` |
-| `navigate_accoding` | `{ action: "back" \| "reload" }` | `"requested"`、`"committed"` 或 `"unchanged"` | 准入后仅 Accoding 窗口的本地工具栏可调用。Windows 返回等待导航提交或确认无需返回，失败时返回提示。macOS 返回和刷新提交后返回 `requested` |
+| `navigate_accoding` | `{ action: "back" \| "reload" }` | `()` | 准入后仅 Accoding 窗口的本地工具栏可调用。返回本站上一条历史或刷新当前页。首页和登录页上的返回不改变页面。Windows 返回未能提交时返回提示 |
 | `list_exams` | 无 | `ExamSummary[]` | 使用当前 Cookie 调用 `GET /api/exams` |
 | `open_exam` | `{ exam_id: uuid }` | `{ "connected": true }` | 调用 `Exam::connect`，等待初始 `sync` 后返回。已结束时返回 `exam_ended`。网络、出站守卫和权限预检已在启动时完成 |
 | `get_exam_status` | 无 | `ClientView` 或 `null` | 读取当前考试状态快照 |

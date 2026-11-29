@@ -8,7 +8,7 @@ use tauri::{
 use super::platform;
 use super::{
     AppHandle, Desktop, Manager, OJ, OJ_WINDOW, PREFLIGHT_BLOCKED, Preflight, Url, Webview,
-    WebviewUrl, WindowEvent, admission, exam, io, is_local_ui,
+    WebviewUrl, WindowEvent, admission, exam, is_local_ui,
 };
 use crate::policy::permits;
 
@@ -174,22 +174,12 @@ pub(super) enum Navigation {
     Reload,
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum NavigationOutcome {
-    Requested,
-    #[cfg(windows)]
-    Unchanged,
-    #[cfg(windows)]
-    Committed,
-}
-
 #[tauri::command]
 pub(super) async fn navigate_accoding(
     app: AppHandle,
     webview: Webview,
     action: Navigation,
-) -> Result<NavigationOutcome, &'static str> {
+) -> Result<(), &'static str> {
     const ERROR: &str = "无法操作 Accoding 页面。";
     if webview.label() != TOOLBAR || webview.window().label() != OJ_WINDOW {
         return Err(ERROR);
@@ -201,14 +191,12 @@ pub(super) async fn navigate_accoding(
     let browser = app.get_webview(OJ).ok_or(ERROR)?;
     let login = app.state::<Desktop>().login.clone();
     match action {
-        Navigation::Back => {
-            #[cfg(windows)]
-            return platform::go_back(&browser, &login)
-                .await
-                .map_err(|_| "无法返回上一页，请重试。");
-            #[cfg(target_os = "macos")]
-            super::platform::go_back(&browser, login).map_err(|_| ERROR)?;
-        }
+        #[cfg(windows)]
+        Navigation::Back => platform::go_back(&browser, &login)
+            .await
+            .map_err(|_| "无法返回上一页，请重试。"),
+        #[cfg(target_os = "macos")]
+        Navigation::Back => super::platform::go_back(&browser, login).map_err(|_| ERROR),
         Navigation::Reload => {
             let origin =
                 serde_json::to_string(&login.origin().ascii_serialization()).map_err(|_| ERROR)?;
@@ -216,8 +204,7 @@ pub(super) async fn navigate_accoding(
                 .eval(format!(
                     "if (window.location.origin === {origin}) window.location.reload()"
                 ))
-                .map_err(|_| ERROR)?;
+                .map_err(|_| ERROR)
         }
     }
-    Ok(NavigationOutcome::Requested)
 }

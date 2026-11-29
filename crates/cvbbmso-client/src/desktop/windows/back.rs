@@ -11,7 +11,7 @@ use webview2_com::{
 };
 use windows_core::{BOOL, HSTRING, PWSTR};
 
-use crate::{desktop::browser::NavigationOutcome, policy::permits};
+use crate::policy::permits;
 
 const BACK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -30,16 +30,13 @@ struct Request {
     key: Option<String>,
 }
 
-pub(in crate::desktop) async fn go_back(
-    browser: &Webview,
-    login: &Url,
-) -> tauri::Result<NavigationOutcome> {
+pub(in crate::desktop) async fn go_back(browser: &Webview, login: &Url) -> tauri::Result<()> {
     tokio::time::timeout(BACK_TIMEOUT, back(browser, login))
         .await
         .map_err(io::Error::other)?
 }
 
-async fn back(browser: &Webview, login: &Url) -> tauri::Result<NavigationOutcome> {
+async fn back(browser: &Webview, login: &Url) -> tauri::Result<()> {
     let origin = login.origin();
     let serialized_origin =
         serde_json::to_string(&origin.ascii_serialization()).map_err(io::Error::other)?;
@@ -59,7 +56,7 @@ async fn back(browser: &Webview, login: &Url) -> tauri::Result<NavigationOutcome
     )?;
     let plan = plan.await.map_err(io::Error::other)?;
     let Plan::Navigate(request) = serde_json::from_str(&plan).map_err(io::Error::other)? else {
-        return Ok(NavigationOutcome::Unchanged);
+        return Ok(());
     };
     let source = Url::parse(&request.source).map_err(tauri::Error::InvalidUrl)?;
     let target = Url::parse(&request.target).map_err(tauri::Error::InvalidUrl)?;
@@ -103,7 +100,7 @@ async fn back(browser: &Webview, login: &Url) -> tauri::Result<NavigationOutcome
         .map_err(io::Error::other)?
         .map_err(io::Error::other)?;
     if outcome.recv().await == Some(true) {
-        Ok(NavigationOutcome::Committed)
+        Ok(())
     } else {
         Err(io::Error::other("Back navigation did not commit").into())
     }
