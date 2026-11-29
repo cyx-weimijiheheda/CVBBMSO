@@ -153,6 +153,7 @@ pub(super) fn run(case: Case, exam_identity: Option<PathBuf>) -> tauri::Result<(
                 login: base.join("user/login")?,
                 identity: base.join("api/users/me")?,
                 data_dir,
+                browser_opening: Mutex::new(()),
                 monitor,
                 blocked: Some(blocked),
             });
@@ -238,7 +239,7 @@ fn exit_matches_case(
     let expect_browser = case != Case::Detected && !case.pauses_install();
     matches!(event, tauri::RunEvent::ExitRequested { code: Some(code), .. } if *code == i32::from(failure))
         && exam::exit_drained(app)
-        && app.get_webview_window(OJ).is_some() == expect_browser
+        && app.get_webview(OJ).is_some() == expect_browser
         && app.state::<FakeAdmission>().shutdowns() == usize::from(case != Case::Detected)
         && (!failure || cleanup_checked.load(Ordering::SeqCst))
 }
@@ -552,6 +553,19 @@ async fn start_fixture(
     });
     tokio::spawn(async move {
         let router = Router::new()
+            .route("/", get(|| async { Redirect::temporary("/index") }))
+            .route(
+                "/index",
+                get(|| async { Html("<title>Fixture home</title>") }),
+            )
+            .route(
+                "/problems",
+                get(|| async { Html("<title>Fixture problems</title>") }),
+            )
+            .route(
+                "/submission/index",
+                get(|| async { Html("<title>Fixture submissions</title>") }),
+            )
             .route(
                 "/user/login",
                 get(move || {
@@ -792,7 +806,7 @@ async fn check_close_confirmation(
     confirm_close(ui).await
 }
 
-async fn evaluate(window: &WebviewWindow, script: &str) -> Result<Value, Error> {
+async fn evaluate(window: &Webview, script: &str) -> Result<Value, Error> {
     let (send, receive) = oneshot::channel();
     let send = std::sync::Mutex::new(Some(send));
     window.eval_with_callback(script, move |output| {
@@ -807,6 +821,10 @@ async fn evaluate(window: &WebviewWindow, script: &str) -> Result<Value, Error> 
 }
 
 async fn wait_for(window: &WebviewWindow, script: &str, what: &str) -> Result<(), Error> {
+    wait_for_webview(window.as_ref(), script, what).await
+}
+
+async fn wait_for_webview(window: &Webview, script: &str, what: &str) -> Result<(), Error> {
     timeout(DEADLINE, async {
         loop {
             if evaluate(window, script)
@@ -863,7 +881,7 @@ async fn check_blocked_preflight(
         "Rust admission rejection",
     )
     .await?;
-    if app.get_webview_window(OJ).is_some() || requests.load(Ordering::Relaxed) != 0 {
+    if app.get_webview(OJ).is_some() || requests.load(Ordering::Relaxed) != 0 {
         return Err(
             io::Error::other("Blocked client created a remote WebView or made a request").into(),
         );
@@ -896,7 +914,7 @@ async fn check_blocked_preflight(
     Ok(())
 }
 
-async fn expect_cookie(oj: &WebviewWindow, base: &Url, session: &str) -> Result<(), Error> {
+async fn expect_cookie(oj: &Webview, base: &Url, session: &str) -> Result<(), Error> {
     let oj = oj.clone();
     let identity = base.join("api/users/me")?;
     let observed = async_runtime::spawn_blocking(move || read_cookies(&oj, identity))
@@ -933,6 +951,7 @@ async fn exercise(
 
     check_ipc(ui, &oj).await?;
     refresh_exams(ui, "已登录，暂无报名考试。", None).await?;
+    check_navigation_toolbar(app, &oj).await?;
     let foreign_url = Url::parse(&format!("http://{foreign}/"))?;
     oj.eval(format!(
         "window.open('{}', '_blank');",
@@ -940,7 +959,7 @@ async fn exercise(
     ))?;
     expect_denial(decisions, "popup", &foreign_url).await?;
     oj.eval("window.open('/rotate', '_blank');")?;
-    wait_for(
+    wait_for_webview(
         &oj,
         "document.title === 'Fixture updated'",
         "same-origin popup routed in place",
@@ -957,7 +976,128 @@ async fn exercise(
     Ok(())
 }
 
-async fn open_fixture_browser(app: &AppHandle, ui: &WebviewWindow) -> Result<WebviewWindow, Error> {
+async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), Error> {
+    let toolbar = app
+        .get_webview(browser::TOOLBAR)
+        .ok_or_else(|| io::Error::other("Accoding toolbar was not created"))?;
+    assert_eq!(
+        evaluate(oj, "window.history.length === 1").await?,
+        true,
+        "bootstrap page became a history entry"
+    );
+    wait_for_webview(
+        &toolbar,
+        "document.querySelector('[data-navigation=back]')?.disabled === false",
+        "Accoding toolbar ready",
+    )
+    .await?;
+    toolbar.eval(
+        "window.deniedStudentCommand = false; window.__TAURI__.core.invoke('inspect_session').catch(() => { window.deniedStudentCommand = true; });",
+    )?;
+    wait_for_webview(
+        &toolbar,
+        "window.deniedStudentCommand",
+        "toolbar IPC isolation",
+    )
+    .await?;
+
+    oj.eval("location.assign('/submission/index')")?;
+    wait_for_webview(
+        oj,
+        "document.title === 'Fixture submissions'",
+        "first sign-in leading directly to submissions",
+    )
+    .await?;
+    click_navigation(&toolbar, "back").await?;
+    wait_for_webview(
+        oj,
+        "location.pathname === '/index' && document.title === 'Fixture home'",
+        "home in place of the previous login page",
+    )
+    .await?;
+    oj.eval("history.replaceState({}, '', '/first-route'); window.replacedHome = true;")?;
+    wait_for_webview(oj, "window.replacedHome === true", "SPA replacing home").await?;
+    click_navigation(&toolbar, "back").await?;
+    wait_for_webview(
+        oj,
+        "location.pathname === '/index' && window.replacedHome === undefined",
+        "home restored when SPA replaced its history entry",
+    )
+    .await?;
+    oj.eval("window.homeMarker = true;")?;
+    click_navigation(&toolbar, "back").await?;
+    assert_eq!(
+        evaluate(oj, "location.pathname === '/index' && window.homeMarker").await?,
+        true
+    );
+
+    oj.eval("location.assign('/problems')")?;
+    wait_for_webview(oj, "document.title === 'Fixture problems'", "problem list").await?;
+    oj.eval("location.assign('/submission/index')")?;
+    wait_for_webview(
+        oj,
+        "document.title === 'Fixture submissions'",
+        "submissions page",
+    )
+    .await?;
+    oj.eval("window.reloadMarker = true;")?;
+    click_navigation(&toolbar, "reload").await?;
+    wait_for_webview(
+        oj,
+        "document.title === 'Fixture submissions' && window.reloadMarker === undefined",
+        "reloaded submissions page",
+    )
+    .await?;
+    click_navigation(&toolbar, "back").await?;
+    wait_for_webview(
+        oj,
+        "document.title === 'Fixture problems'",
+        "previous site page",
+    )
+    .await?;
+
+    oj.eval("history.pushState({}, '', '/submission/index?spa=1');")?;
+    wait_for_webview(
+        oj,
+        "location.search === '?spa=1'",
+        "same-document history entry",
+    )
+    .await?;
+    click_navigation(&toolbar, "back").await?;
+    wait_for_webview(
+        oj,
+        "location.pathname === '/problems'",
+        "previous SPA route",
+    )
+    .await?;
+    click_navigation(&toolbar, "back").await?;
+    wait_for_webview(
+        oj,
+        "document.title === 'Fixture home'",
+        "return to site home",
+    )
+    .await?;
+    Ok(())
+}
+
+async fn click_navigation(toolbar: &Webview, action: &str) -> Result<(), Error> {
+    let button = format!("document.querySelector('[data-navigation=\"{action}\"]')");
+    let ready = format!("{button}?.disabled === false");
+    wait_for_webview(toolbar, &ready, "Accoding navigation button").await?;
+    toolbar.eval(format!("{button}.click()"))?;
+    wait_for_webview(toolbar, &ready, "Accoding navigation reply").await?;
+    assert_eq!(
+        evaluate(
+            toolbar,
+            "document.querySelector('[role=status]').textContent"
+        )
+        .await?,
+        ""
+    );
+    Ok(())
+}
+
+async fn open_fixture_browser(app: &AppHandle, ui: &WebviewWindow) -> Result<Webview, Error> {
     wait_for(
         ui,
         "document.querySelector('#inspect')?.disabled === false && !document.querySelector('#admitted-controls').hidden",
@@ -967,7 +1107,9 @@ async fn open_fixture_browser(app: &AppHandle, ui: &WebviewWindow) -> Result<Web
     ui.eval("document.querySelector('#open').click()")?;
     let oj = timeout(DEADLINE, async {
         loop {
-            if let Some(oj) = app.get_webview_window(OJ) {
+            if let Some(oj) = app.get_webview(OJ)
+                && oj.url().is_ok_and(|url| url.path() == "/user/login")
+            {
                 return oj;
             }
             sleep(Duration::from_millis(50)).await;
@@ -975,7 +1117,7 @@ async fn open_fixture_browser(app: &AppHandle, ui: &WebviewWindow) -> Result<Web
     })
     .await
     .map_err(|_| io::Error::other("Local command did not open the Accoding window"))?;
-    wait_for(&oj, "document.title === 'Fixture login'", "remote fixture").await?;
+    wait_for_webview(&oj, "document.title === 'Fixture login'", "remote fixture").await?;
     Ok(oj)
 }
 
@@ -1001,11 +1143,7 @@ async fn refresh_exams(ui: &WebviewWindow, status: &str, exam: Option<&str>) -> 
     wait_for(ui, &assertion, status).await
 }
 
-async fn check_exam_refresh(
-    ui: &WebviewWindow,
-    oj: &WebviewWindow,
-    base: &Url,
-) -> Result<(), Error> {
+async fn check_exam_refresh(ui: &WebviewWindow, oj: &Webview, base: &Url) -> Result<(), Error> {
     let enrolled = "已加载 1 场考试。";
     refresh_exams(ui, enrolled, Some(EXAM_TITLE)).await?;
     for (route, status) in [
@@ -1016,7 +1154,7 @@ async fn check_exam_refresh(
         oj.navigate(base.join(route)?)?;
         let path = serde_json::to_string(&format!("/{route}"))?;
         let ready = format!("location.pathname === {path} && document.readyState === 'complete'");
-        wait_for(oj, &ready, route).await?;
+        wait_for_webview(oj, &ready, route).await?;
         refresh_exams(ui, status, None).await?;
 
         oj.navigate(base.join("rotate")?)?;
@@ -1034,12 +1172,13 @@ async fn check_exam_refresh(
     Ok(())
 }
 
-async fn check_reopen(ui: &WebviewWindow, oj: &WebviewWindow) -> Result<(), Error> {
-    oj.close()?;
-    wait_for_visibility(oj, false).await?;
+async fn check_reopen(ui: &WebviewWindow, oj: &Webview) -> Result<(), Error> {
+    let window = oj.window();
+    window.close()?;
+    wait_for_visibility(&window, false).await?;
     ui.eval("document.querySelector('#open').click()")?;
-    wait_for_visibility(oj, true).await?;
-    wait_for(
+    wait_for_visibility(&window, true).await?;
+    wait_for_webview(
         oj,
         "document.title === 'Fixture updated'",
         "the original Accoding page",
@@ -1047,7 +1186,7 @@ async fn check_reopen(ui: &WebviewWindow, oj: &WebviewWindow) -> Result<(), Erro
     .await
 }
 
-async fn wait_for_visibility(window: &WebviewWindow, visible: bool) -> Result<(), Error> {
+async fn wait_for_visibility(window: &tauri::Window, visible: bool) -> Result<(), Error> {
     timeout(DEADLINE, async {
         while window.is_visible()? != visible {
             sleep(Duration::from_millis(50)).await;
@@ -1079,7 +1218,7 @@ async fn expect_denial(
     Ok(())
 }
 
-async fn check_ipc(ui: &WebviewWindow, oj: &WebviewWindow) -> Result<(), Error> {
+async fn check_ipc(ui: &WebviewWindow, oj: &Webview) -> Result<(), Error> {
     oj.eval(
         r#"
         window.boundaryResult = "pending";
@@ -1093,6 +1232,7 @@ async fn check_ipc(ui: &WebviewWindow, oj: &WebviewWindow) -> Result<(), Error> 
                 invoke("vm_preflight", { retry: true }),
                 invoke("admission_status", { retry: true }),
                 invoke("authorize_macos_egress"),
+                invoke("navigate_accoding", { action: "reload" }),
                 invoke("inspect_session"),
                 invoke("list_exams"),
                 invoke("open_exam", { exam_id: "00000000-0000-0000-0000-000000000010" }),
@@ -1115,7 +1255,7 @@ async fn check_ipc(ui: &WebviewWindow, oj: &WebviewWindow) -> Result<(), Error> 
         })();
     "#,
     )?;
-    wait_for(
+    wait_for_webview(
         oj,
         "window.boundaryResult === 'blocked'",
         "remote IPC denial",

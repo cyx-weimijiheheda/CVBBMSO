@@ -1,0 +1,6 @@
+{
+  "identifier": "accoding-toolbar",
+  "description": "Navigation from the trusted Accoding toolbar",
+  "webviews": ["accoding-toolbar"],
+  "permissions": ["allow-navigate-accoding"]
+}

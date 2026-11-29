@@ -17,6 +17,7 @@ use super::{
     Error, ExamEvent, ExamPhase, FIRST, Fixture, OffsetDateTime, Ordering, RecordingPolicy,
     ServerMessage, Uuid, WebviewWindow, check_pending_close, connection, io, oneshot,
     open_enrolled_fixture, open_fixture_browser, probe, probe_value, timeout, wait_for,
+    wait_for_webview,
 };
 use crate::desktop::{Desktop, smoke::FIXTURE_USER_ID};
 
@@ -181,7 +182,7 @@ async fn check_recovery_account(
 ) -> Result<(), Error> {
     let oj = open_fixture_browser(app, ui).await?;
     oj.eval("location.assign('/relogin/other')")?;
-    wait_for(
+    wait_for_webview(
         &oj,
         "document.title === 'Fixture other candidate'",
         "another verified account",
@@ -194,7 +195,7 @@ async fn check_recovery_account(
     )?;
     assert_eq!(probe_value(ui).await?, json!({ "error": "exam_ended" }));
     oj.eval("location.assign('/relogin/same')")?;
-    wait_for(
+    wait_for_webview(
         &oj,
         "document.title === 'Fixture renewed candidate'",
         "the original verified account",

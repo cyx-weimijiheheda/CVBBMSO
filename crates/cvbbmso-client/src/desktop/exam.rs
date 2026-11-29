@@ -20,7 +20,7 @@ use url::{Origin, Url};
 use uuid::Uuid;
 
 use super::{
-    Desktop, OJ, ReadSessionError, UI,
+    Desktop, OJ_WINDOW, ReadSessionError, UI,
     admission::{Admission, CleanupError, Failure, Status},
     current_cookies,
 };
@@ -246,7 +246,7 @@ async fn finish_exit(app: &AppHandle, code: i32, cleanup: Result<(), CleanupErro
                     && window.show().is_ok()
                 {
                     let _ = window.unminimize();
-                    if let Some(browser) = current.get_webview_window(OJ) {
+                    if let Some(browser) = current.get_window(OJ_WINDOW) {
                         let _ = browser.destroy();
                     }
                     sessions.exit.send_replace(Exit::AwaitingConfirmation(code));

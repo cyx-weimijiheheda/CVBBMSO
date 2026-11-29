@@ -1,6 +1,6 @@
 use std::{io, ptr::null_mut, sync::mpsc, time::Duration};
 
-use tauri::WebviewWindow;
+use tauri::Webview;
 use url::Url;
 use webview2_com::{
     LaunchingExternalUriSchemeEventHandler,
@@ -30,7 +30,7 @@ pub(super) fn is_elevated() -> bool {
     }
 }
 
-pub(super) fn lock_down(browser: &WebviewWindow) -> tauri::Result<()> {
+pub(super) fn lock_down(browser: &Webview) -> tauri::Result<()> {
     let (send, receive) = mpsc::channel();
     browser.with_webview(move |native| {
         let set_options = || -> windows_core::Result<()> {
@@ -66,7 +66,7 @@ pub(super) fn lock_down(browser: &WebviewWindow) -> tauri::Result<()> {
 }
 
 pub(super) fn cookie_pairs(
-    browser: &WebviewWindow,
+    browser: &Webview,
     identity: Url,
 ) -> tauri::Result<Vec<(String, String)>> {
     Ok(browser
@@ -77,7 +77,7 @@ pub(super) fn cookie_pairs(
 }
 
 #[cfg(test)]
-pub(super) fn assert_locked(browser: &WebviewWindow) -> tauri::Result<()> {
+pub(super) fn assert_locked(browser: &Webview) -> tauri::Result<()> {
     let (send, receive) = mpsc::channel();
     browser.with_webview(move |native| {
         let read_options = || -> windows_core::Result<(bool, bool)> {

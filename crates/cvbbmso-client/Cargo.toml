@@ -21,7 +21,7 @@ cvbbmso-protocol.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tauri.workspace = true
+tauri = { workspace = true, features = ["unstable"] }
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
@@ -34,7 +34,7 @@ block2.workspace = true
 libc.workspace = true
 objc2-core-graphics = { workspace = true, features = ["CGWindow"] }
 objc2-foundation.workspace = true
-objc2-web-kit.workspace = true
+objc2-web-kit = { workspace = true, features = ["WKBackForwardList", "WKBackForwardListItem"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com.workspace = true
