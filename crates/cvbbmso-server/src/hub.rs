@@ -1700,14 +1700,16 @@ impl Manager {
                 matches!(op, PendingOp::Disconnect(lost) if lost.connection.id == current.connection.id)
             })
         {
-            // Keep old-generation writes ahead of the disconnect, without moving them
-            // ahead of an admin removal. The waiting admissions keep their own order.
+            // Only waiting admissions yield. Old writes and removals keep their order.
             let next = slot
                 .pending
                 .iter()
                 .take(disconnect)
-                .take_while(|op| !matches!(op, PendingOp::AdminRemove { .. }))
-                .position(|op| matches!(op, PendingOp::Reliable { connection, .. } if connection.id == current.connection.id))
+                .position(|op| match op {
+                    PendingOp::Reliable { connection, .. } => connection.id == current.connection.id,
+                    PendingOp::AdminRemove { .. } => true,
+                    _ => false,
+                })
                 .unwrap_or(disconnect);
             return slot.pending.remove(next);
         }
@@ -1784,13 +1786,19 @@ impl Manager {
                 processed,
             ),
             PendingOp::AdminRemove { actor, op, reply } => {
-                let last_seen_at = self
-                    .students
-                    .get(&student)
-                    .and_then(|slot| slot.current.as_ref())
-                    .and_then(|current| {
-                        self.heartbeats.take_student(student, current.connection.id)
-                    });
+                let last_seen_at = self.students.get(&student).and_then(|slot| {
+                    let connection_id = slot.current.as_ref()?.connection.id;
+                    // A queued disconnect may already hold the final heartbeat.
+                    slot.pending
+                        .iter()
+                        .find_map(|op| match op {
+                            PendingOp::Disconnect(lost) if lost.connection.id == connection_id => {
+                                lost.last_seen_at
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| self.heartbeats.take_student(student, connection_id))
+                });
                 Some((
                     WritePriority::Immediate,
                     BatchWrite::Admin {

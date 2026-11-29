@@ -823,6 +823,229 @@ async fn replacement_settles_the_earlier_socket_close_and_preserves_queued_event
     }
 }
 
+async fn queue_test_incident(
+    hub: &Hub,
+    connection: Connection,
+    seq: i64,
+    occurred_at: OffsetDateTime,
+) -> oneshot::Receiver<SessionAck> {
+    hub.enqueue_reliable(
+        connection,
+        ClientMessage::Event {
+            seq,
+            event: ExamEvent::Incident(ClientIncident {
+                code: IncidentCode::NavigationDenied,
+                occurred_at,
+                detail: Some(format!("event {seq}")),
+            }),
+        },
+        Instant::now(),
+        hub.budget().try_acquire(64).unwrap(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn assert_revoked_runtime(
+    exam: &ExamService,
+    student: StudentKey,
+    heartbeat: OffsetDateTime,
+    old_closed: oneshot::Receiver<Option<SocketError>>,
+) {
+    assert_eq!(
+        old_closed.await.unwrap().unwrap().code,
+        error_code::NOT_ENROLLED
+    );
+    let output = exam
+        .admin()
+        .execute(
+            "staff".into(),
+            AdminOperation::StudentsShow {
+                exam_id: student.exam_id,
+                oj_user_id: student.oj_user_id,
+            },
+        )
+        .await
+        .unwrap();
+    let AdminOutput::Student(runtime) = output else {
+        panic!("expected the revoked student's runtime");
+    };
+    assert!(!runtime.connected);
+    assert_eq!(runtime.last_seen_at, Some(heartbeat));
+}
+
+fn queue_test_removal(
+    hub: &Hub,
+    student: StudentKey,
+) -> oneshot::Receiver<Result<AdminOutput, DomainError>> {
+    let (reply, removal) = oneshot::channel();
+    assert!(
+        hub.requests
+            .try_send(Request::Admin {
+                actor: "staff".into(),
+                op: AdminOperation::ParticipantsRemove {
+                    exam_id: student.exam_id,
+                    oj_user_id: student.oj_user_id,
+                },
+                reply,
+            })
+            .is_ok()
+    );
+    removal
+}
+
+async fn finish_queued_admissions(
+    manager: &mut Manager,
+    first: (mpsc::Receiver<ServerMessage>, oneshot::Receiver<Instant>),
+    second: (mpsc::Receiver<ServerMessage>, oneshot::Receiver<Instant>),
+) {
+    for (mut frames, mut admitted) in [first, second] {
+        assert_eq!(
+            admitted.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        );
+        finish_next_student_write(manager).await;
+        assert!(admitted.try_recv().is_ok());
+        assert!(matches!(
+            frames.try_recv().unwrap(),
+            ServerMessage::Sync {
+                ack_event_through: 2,
+                ..
+            }
+        ));
+    }
+}
+
+async fn fill_writer_before_removal(manager: &mut Manager, student: StudentKey) {
+    let (handle, completions, writer) = DatabaseWriter::new(
+        Arc::clone(&manager.exam),
+        WriterConfig {
+            queue_capacity: 1,
+            ..WriterConfig::default()
+        },
+    );
+    manager.writer = handle;
+    manager.completions = completions;
+    assert!(manager.writer.try_send(WriterRequest::StorageProbe).is_ok());
+    manager.pump_writer();
+    assert!(manager.writer_backpressured);
+    assert!(matches!(
+        manager.students[&student].pending.front(),
+        Some(PendingOp::AdminRemove { .. })
+    ));
+    manager.writer_task = Some(tokio::spawn(writer.run()));
+    let probe = manager.completions.recv().await.unwrap();
+    manager.handle_batch_completion(probe);
+}
+
+async fn exercise_removal_between_queued_admissions(remove_before_start: bool) {
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    let heartbeat = start - Duration::from_secs(1);
+    let (exam, clock) = open_test_storage_at(heartbeat - Duration::from_secs(1)).await;
+    let student = StudentKey {
+        exam_id: setup_test_exam(&exam, 1, start).await,
+        oj_user_id: 1,
+    };
+    let (hub, mut manager) = Manager::new(Arc::clone(&exam), Duration::from_secs(25));
+    let (old, _frames, old_closed, admitted) = connect_test_student(&hub, student).await;
+    let request = manager.requests.try_recv().unwrap();
+    manager.handle_request(request);
+    finish_next_student_write(&mut manager).await;
+    admitted.await.unwrap();
+
+    clock.store(heartbeat.unix_timestamp(), Ordering::Relaxed);
+    manager.heartbeats.record(student, old.id, heartbeat);
+    let (_, mut first_frames, first_closed, mut first_admitted) =
+        connect_test_student(&hub, student).await;
+    let before_removal = queue_test_incident(&hub, old, 1, heartbeat).await;
+    let mut removal = queue_test_removal(&hub, student);
+    let (second, mut second_frames, _second_closed, mut second_admitted) =
+        connect_test_student(&hub, student).await;
+    let mut after_removal = queue_test_incident(&hub, old, 2, heartbeat).await;
+    let end = hub.observe_end(DisconnectReason::Closed, None);
+    manager.students[&student]
+        .current
+        .as_ref()
+        .unwrap()
+        .transport_end
+        .record(&end);
+    hub.end_observed(old, end).await;
+
+    if !remove_before_start {
+        clock.store(start.unix_timestamp(), Ordering::Relaxed);
+    }
+    for _ in 0..5 {
+        let request = manager.requests.try_recv().unwrap();
+        manager.handle_request(request);
+        manager.pump_writer();
+        assert!(manager.in_flight_ops.is_empty());
+    }
+    let request = manager.requests.try_recv().unwrap();
+    manager.handle_request(request);
+    finish_next_student_write(&mut manager).await;
+    assert!(before_removal.await.is_ok());
+    if remove_before_start {
+        fill_writer_before_removal(&mut manager, student).await;
+    }
+    finish_next_student_write(&mut manager).await;
+    let removal = removal
+        .try_recv()
+        .expect("removal should run before disconnect");
+
+    if remove_before_start {
+        assert!(matches!(removal, Ok(AdminOutput::ParticipantRemoved)));
+        assert_eq!(
+            after_removal.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            first_admitted.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            second_admitted.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(first_frames.try_recv().is_err());
+        assert!(second_frames.try_recv().is_err());
+        assert_revoked_runtime(&exam, student, heartbeat, old_closed).await;
+    } else {
+        assert!(matches!(removal, Err(DomainError::Conflict)));
+        finish_next_student_write(&mut manager).await;
+        assert!(after_removal.try_recv().is_ok());
+        finish_next_student_write(&mut manager).await;
+        assert!(old_closed.await.unwrap().is_none());
+    }
+    let rows = student_incidents(&exam, student).await;
+    let expected = if remove_before_start { 1 } else { 2 };
+    assert_eq!(rows.len(), expected, "{rows:?}");
+    assert!(
+        rows.iter()
+            .all(|row| row.source == cvbbmso_protocol::admin::IncidentSource::Client)
+    );
+    if !remove_before_start {
+        finish_queued_admissions(
+            &mut manager,
+            (first_frames, first_admitted),
+            (second_frames, second_admitted),
+        )
+        .await;
+        assert!(first_closed.await.unwrap().is_none());
+        let current = manager.students[&student].current.as_ref().unwrap();
+        assert_eq!(current.connection.id, second.id);
+    }
+}
+
+#[tokio::test]
+async fn failed_removal_keeps_events_on_each_side_of_the_barrier_before_replacement() {
+    exercise_removal_between_queued_admissions(false).await;
+}
+
+#[tokio::test]
+async fn successful_removal_rejects_waiting_admissions_and_later_events() {
+    exercise_removal_between_queued_admissions(true).await;
+}
+
 #[tokio::test]
 async fn pending_replacement_cannot_bypass_lost_recovery_after_failed_admin_removal() {
     let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
