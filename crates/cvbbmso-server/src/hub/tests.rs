@@ -254,6 +254,7 @@ async fn connect_test_student(
         frames: frames_tx,
         close: close_tx,
         admitted: admitted_tx,
+        transport_end: TransportEnd::default(),
     };
     assert!(
         hub.connect(connection, hello, "test@example.test".into(), peer)
@@ -406,7 +407,8 @@ async fn writer_failure_keeps_the_earlier_read_close_when_the_hub_mailbox_is_ful
         failure.await.unwrap();
         writer_finished.set(true);
     };
-    let session = drive_session(&hub, connection, read, write);
+    let transport_end = TransportEnd::default();
+    let session = drive_session(&hub, connection, &transport_end, read, write);
     tokio::pin!(session);
 
     tokio::select! {
@@ -432,18 +434,113 @@ async fn writer_failure_keeps_the_earlier_read_close_when_the_hub_mailbox_is_ful
     session.await;
     let Ok(Request::End {
         connection: ended,
-        reason,
-        error,
-        observed_at,
+        end,
     }) = manager.requests.try_recv()
     else {
         panic!("expected the socket's disconnect notification");
     };
     assert_eq!(ended.id, connection.id);
-    assert_eq!(reason, DisconnectReason::Closed);
-    assert!(error.is_none());
-    assert_eq!(observed_at, before_start);
+    assert_eq!(end.observation.reason, DisconnectReason::Closed);
+    assert!(end.error.is_none());
+    assert_eq!(end.observation.observed_at, before_start);
     assert!(manager.requests.is_empty());
+}
+
+#[tokio::test]
+async fn retry_timeout_uses_the_socket_close_observed_before_start() {
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    let before_start = start - Duration::from_secs(1);
+    let (exam, clock) = open_test_storage_at(before_start).await;
+    let student = StudentKey {
+        exam_id: setup_test_exam(&exam, 1, start).await,
+        oj_user_id: 1,
+    };
+    let (mut hub, mut manager) = Manager::new(Arc::clone(&exam), Duration::from_secs(25));
+    (hub.requests, manager.requests) = mpsc::channel(1);
+    let (connection, _frames, closed, admitted) = connect_test_student(&hub, student).await;
+    let request = manager.requests.recv().await.unwrap();
+    manager.handle_request(request);
+    manager.pump_writer();
+    let completion = manager.completions.recv().await.unwrap();
+    manager.handle_batch_completion(completion);
+    admitted.await.unwrap();
+
+    let slot = manager.students.get_mut(&student).unwrap();
+    let current = slot.current.as_mut().unwrap();
+    let until_deadline = Duration::from_secs(1);
+    let deadline = Instant::now() + until_deadline;
+    current.deadline = deadline;
+    let transport_end = current.transport_end.clone();
+    let timer_id = Uuid::new_v4();
+    let (processed, _ack) = oneshot::channel();
+    slot.waiting_retry = Some((
+        timer_id,
+        WaitingRetry {
+            connection,
+            op: ReliableOp::Status(current.state),
+            received_at: before_start,
+            attempt: 2,
+            permit: hub.budget().try_acquire(64).unwrap(),
+            processed,
+        },
+    ));
+    manager.retry_timers.insert((deadline, timer_id), student);
+
+    assert!(hub.requests.try_send(Request::ScheduleTick).is_ok());
+    let mut reader = stream::iter([Ok(Message::Close(None))]);
+    let read = read_frames(&mut reader, &hub, connection, deadline);
+    let write = async { assert!(closed.await.unwrap().is_none()) };
+    let session = drive_session(&hub, connection, &transport_end, read, write);
+    tokio::pin!(session);
+    tokio::select! {
+        biased;
+        () = &mut session => panic!("the Hub mailbox should still be full"),
+        () = std::future::ready(()) => {}
+    }
+
+    time::pause();
+    time::advance(until_deadline).await;
+    time::resume();
+    clock.store(start.unix_timestamp(), Ordering::Relaxed);
+    manager.fire_due_retries();
+    manager.pump_writer();
+    let completion = manager.completions.recv().await.unwrap();
+    manager.handle_batch_completion(completion);
+    assert!(manager.students[&student].current.is_none());
+
+    assert!(matches!(
+        manager.requests.try_recv(),
+        Ok(Request::ScheduleTick)
+    ));
+    session.await;
+    let request = manager.requests.try_recv().unwrap();
+    manager.handle_request(request);
+    let admin = exam.admin();
+    let stored = admin
+        .execute(
+            "staff".into(),
+            AdminOperation::StudentsShow {
+                exam_id: student.exam_id,
+                oj_user_id: student.oj_user_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(stored, AdminOutput::Student(row) if !row.connected));
+    let recorded = admin
+        .execute(
+            "staff".into(),
+            AdminOperation::IncidentsList {
+                exam_id: student.exam_id,
+                oj_user_id: Some(student.oj_user_id),
+                kind: None,
+                since: None,
+                until: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(recorded, AdminOutput::Incidents(rows) if rows.is_empty()));
 }
 
 #[tokio::test]
@@ -696,6 +793,7 @@ async fn idle_storage_fault_recovers_on_schedule_tick_and_admits_next_connect() 
                 frames: frames_tx,
                 close: close_tx,
                 admitted: admitted_tx,
+                transport_end: TransportEnd::default(),
             },
         )
         .await
@@ -725,6 +823,7 @@ async fn idle_storage_fault_recovers_on_schedule_tick_and_admits_next_connect() 
                 frames: frames_tx,
                 close: close_tx,
                 admitted: admitted_tx,
+                transport_end: TransportEnd::default(),
             },
         )
         .await
@@ -762,6 +861,7 @@ async fn unrelated_batch_completion_preserves_in_flight_heartbeat_snapshot() {
                 backpressure_paused: false,
                 frames: frames_tx,
                 close: close_tx,
+                transport_end: TransportEnd::default(),
                 state: cvbbmso_protocol::ClientState {
                     execution: cvbbmso_protocol::ExecutionState::Ready,
                     recording: cvbbmso_protocol::RecordingState::Idle,
@@ -880,6 +980,7 @@ fn make_test_current(
         backpressure_paused,
         frames: frames_tx,
         close: close_tx,
+        transport_end: TransportEnd::default(),
         state: cvbbmso_protocol::ClientState {
             execution: cvbbmso_protocol::ExecutionState::Ready,
             recording: cvbbmso_protocol::RecordingState::Idle,
@@ -1049,6 +1150,7 @@ async fn backpressure_pause_preserves_busy_retry_delay_past_old_deadline() {
                 backpressure_paused: true,
                 frames: frames_tx,
                 close: close_tx,
+                transport_end: TransportEnd::default(),
                 state: cvbbmso_protocol::ClientState {
                     execution: cvbbmso_protocol::ExecutionState::Ready,
                     recording: cvbbmso_protocol::RecordingState::Idle,

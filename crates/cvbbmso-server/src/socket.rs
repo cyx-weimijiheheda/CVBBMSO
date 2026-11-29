@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::hub::{
     Connection, Hub, OUTBOUND_CAPACITY, ObservedEnd, Peer, SessionAck, SocketError, StudentKey,
+    TransportEnd,
 };
 
 pub(crate) async fn run(
@@ -59,6 +60,7 @@ async fn session(
     let (frames, outgoing) = mpsc::channel(OUTBOUND_CAPACITY);
     let (close, closing) = oneshot::channel();
     let (admitted, admission) = oneshot::channel();
+    let transport_end = TransportEnd::default();
     if !hub
         .connect(
             connection,
@@ -68,6 +70,7 @@ async fn session(
                 frames,
                 close,
                 admitted,
+                transport_end: transport_end.clone(),
             },
         )
         .await
@@ -81,24 +84,28 @@ async fn session(
         let deadline = admission.await.ok()?;
         read_frames(&mut reader, &hub, connection, deadline).await
     };
-    drive_session(&hub, connection, read, write).await;
+    drive_session(&hub, connection, &transport_end, read, write).await;
 }
 
 pub(super) async fn drive_session(
     hub: &Hub,
     connection: Connection,
+    transport_end: &TransportEnd,
     read: impl Future<Output = Option<ObservedEnd>>,
     write: impl Future<Output = ()>,
 ) {
     tokio::pin!(write);
     let end = tokio::select! {
         () = &mut write => {
-            hub.end(connection, DisconnectReason::Closed, None).await;
+            let end = hub.observe_end(DisconnectReason::Closed, None);
+            transport_end.record(&end);
+            hub.end_observed(connection, end).await;
             return;
         }
         end = read => end,
     };
     if let Some(end) = end {
+        transport_end.record(&end);
         // Keep draining the writer even when the Hub mailbox delays the disconnect notice.
         tokio::join!(hub.end_observed(connection, end), write);
     } else {

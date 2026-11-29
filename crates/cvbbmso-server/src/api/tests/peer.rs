@@ -3,7 +3,7 @@
 use tokio::{sync::oneshot, time::Instant};
 
 use super::*;
-use crate::hub::{Connection, Peer, SocketError};
+use crate::hub::{Connection, Peer, SocketError, TransportEnd};
 
 // Direct peers let tests order stale notifications and prove that no command
 // was emitted without waiting for a real socket or an arbitrary sleep.
@@ -47,7 +47,8 @@ impl TestPeer {
                     Peer {
                         frames,
                         close,
-                        admitted
+                        admitted,
+                        transport_end: TransportEnd::default(),
                     }
                 )
                 .await

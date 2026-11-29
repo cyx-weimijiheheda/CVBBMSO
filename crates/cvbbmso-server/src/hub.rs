@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -80,6 +80,7 @@ pub(crate) struct Peer {
     pub(crate) frames: mpsc::Sender<ServerMessage>,
     pub(crate) close: oneshot::Sender<Option<SocketError>>,
     pub(crate) admitted: oneshot::Sender<Instant>,
+    pub(crate) transport_end: TransportEnd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,9 +90,40 @@ pub(crate) enum SessionAck {
 }
 
 pub(crate) struct ObservedEnd {
-    reason: DisconnectReason,
+    observation: EndObservation,
     error: Option<SocketError>,
+}
+
+#[derive(Clone, Copy)]
+struct EndObservation {
+    reason: DisconnectReason,
     observed_at: OffsetDateTime,
+    monotonic_at: Instant,
+}
+
+impl EndObservation {
+    fn new(exam: &ExamService, reason: DisconnectReason) -> Self {
+        Self {
+            reason,
+            observed_at: exam.now(),
+            monotonic_at: Instant::now(),
+        }
+    }
+
+    fn is_valid(self, heartbeat_deadline: Option<Instant>) -> bool {
+        self.reason != DisconnectReason::HeartbeatTimeout
+            || heartbeat_deadline.is_some_and(|deadline| self.monotonic_at >= deadline)
+    }
+}
+
+/// The socket publishes its observation before waiting for the Hub mailbox.
+#[derive(Clone, Default)]
+pub(crate) struct TransportEnd(Arc<OnceLock<EndObservation>>);
+
+impl TransportEnd {
+    pub(crate) fn record(&self, end: &ObservedEnd) {
+        let _ = self.0.set(end.observation);
+    }
 }
 
 struct HeartbeatMsg {
@@ -121,9 +153,7 @@ enum Request {
     },
     End {
         connection: Connection,
-        reason: DisconnectReason,
-        error: Option<SocketError>,
-        observed_at: OffsetDateTime,
+        end: ObservedEnd,
     },
     #[allow(dead_code)] // Coordinated admin entry point for upcoming admin HTTP/UDS endpoints.
     Admin {
@@ -262,12 +292,12 @@ impl Hub {
         error: Option<SocketError>,
     ) -> ObservedEnd {
         ObservedEnd {
-            reason,
+            observation: EndObservation::new(&self.exam, reason),
             error,
-            observed_at: self.exam.now(),
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn end(
         &self,
         connection: Connection,
@@ -279,15 +309,7 @@ impl Hub {
     }
 
     pub(crate) async fn end_observed(&self, connection: Connection, end: ObservedEnd) {
-        let _ = self
-            .requests
-            .send(Request::End {
-                connection,
-                reason: end.reason,
-                error: end.error,
-                observed_at: end.observed_at,
-            })
-            .await;
+        let _ = self.requests.send(Request::End { connection, end }).await;
     }
 
     pub(crate) async fn admin(
@@ -365,6 +387,7 @@ struct Current {
     backpressure_paused: bool,
     frames: mpsc::Sender<ServerMessage>,
     close: oneshot::Sender<Option<SocketError>>,
+    transport_end: TransportEnd,
     state: ClientState,
     exam_times: Option<(OffsetDateTime, OffsetDateTime)>,
     start: Option<Command>,
@@ -411,6 +434,17 @@ struct Command {
 }
 
 impl Current {
+    fn heartbeat_deadline(&self) -> Option<Instant> {
+        (!self.backpressure_paused).then_some(self.deadline)
+    }
+
+    fn pending_transport_end(&self) -> PendingTransportEnd {
+        PendingTransportEnd {
+            transport_end: self.transport_end.clone(),
+            heartbeat_deadline: self.heartbeat_deadline(),
+        }
+    }
+
     fn send(&mut self, frame: ServerMessage) -> bool {
         if let ServerMessage::Command {
             command_id, name, ..
@@ -496,11 +530,42 @@ impl HeartbeatCache {
 
 struct LostConnection {
     connection: Connection,
-    reason: DisconnectReason,
-    observed_at: OffsetDateTime,
+    observation: EndObservation,
+    transport_end: Option<PendingTransportEnd>,
     last_seen_at: Option<OffsetDateTime>,
     pending_error: Option<SocketError>,
     close: Option<(oneshot::Sender<Option<SocketError>>, Option<SocketError>)>,
+}
+
+struct PendingTransportEnd {
+    transport_end: TransportEnd,
+    heartbeat_deadline: Option<Instant>,
+}
+
+impl LostConnection {
+    fn merge_observation(&mut self, observation: EndObservation) {
+        if observation.monotonic_at < self.observation.monotonic_at {
+            self.observation = observation;
+        }
+    }
+
+    fn disconnect_write(&mut self) -> BatchWrite {
+        if let Some(pending) = &self.transport_end
+            && let Some(observation) = pending.transport_end.0.get().copied()
+            && observation.is_valid(pending.heartbeat_deadline)
+        {
+            self.merge_observation(observation);
+        }
+        let student = self.connection.student;
+        BatchWrite::Disconnect {
+            exam_id: student.exam_id,
+            oj_user_id: student.oj_user_id,
+            connection_id: Some(self.connection.id),
+            reason: self.observation.reason,
+            observed_at: self.observation.observed_at,
+            last_seen_at: self.last_seen_at,
+        }
+    }
 }
 
 enum ReliableOp {
@@ -847,12 +912,7 @@ impl Manager {
                 paused,
                 ack,
             } => self.handle_backpressure(connection, paused, ack),
-            Request::End {
-                connection,
-                reason,
-                error,
-                observed_at,
-            } => self.begin_end_at(connection, reason, error, observed_at),
+            Request::End { connection, end } => self.begin_end_observed(connection, end),
             Request::Admin { actor, op, reply } => self.handle_admin(actor, op, reply),
             Request::ScheduledCommands { candidates } => self.handle_scheduled_commands(candidates),
             Request::ScheduleTick => {
@@ -1138,32 +1198,29 @@ impl Manager {
         reason: DisconnectReason,
         error: Option<SocketError>,
     ) {
-        self.begin_end_at(connection, reason, error, self.exam.now());
+        self.begin_end_observed(
+            connection,
+            ObservedEnd {
+                observation: EndObservation::new(&self.exam, reason),
+                error,
+            },
+        );
     }
 
-    fn begin_end_at(
-        &mut self,
-        connection: Connection,
-        reason: DisconnectReason,
-        error: Option<SocketError>,
-        observed_at: OffsetDateTime,
-    ) {
+    fn begin_end_observed(&mut self, connection: Connection, end: ObservedEnd) {
         let student = connection.student;
         let Some(slot) = self.students.get_mut(&student) else {
             return;
         };
-        if slot
+        let Some(current) = slot
             .current
             .as_ref()
-            .is_none_or(|current| current.connection.id != connection.id)
-        {
+            .filter(|current| current.connection.id == connection.id)
+        else {
             return;
-        }
-        if matches!(reason, DisconnectReason::HeartbeatTimeout)
-            && slot.current.as_ref().is_some_and(|current| {
-                current.backpressure_paused || Instant::now() < current.deadline
-            })
-        {
+        };
+        let ObservedEnd { observation, error } = end;
+        if !observation.is_valid(current.heartbeat_deadline()) {
             return;
         }
 
@@ -1178,21 +1235,25 @@ impl Manager {
         }
 
         if slot.closing {
-            if error.is_some() || had_retry {
+            let discard_pending = error.is_some() || had_retry;
+            if discard_pending {
                 slot.pending.retain(|op| {
                     matches!(op, PendingOp::Disconnect(_))
                         || op.connection_id() != Some(connection.id)
                 });
-                if let Some(error) = error {
-                    for op in &mut slot.pending {
-                        if let PendingOp::Disconnect(lost) = op
-                            && lost.connection.id == connection.id
-                        {
-                            lost.pending_error = Some(error);
-                            break;
-                        }
+            }
+            for op in &mut slot.pending {
+                if let PendingOp::Disconnect(lost) = op
+                    && lost.connection.id == connection.id
+                {
+                    lost.merge_observation(observation);
+                    if error.is_some() {
+                        lost.pending_error = error;
                     }
+                    break;
                 }
+            }
+            if discard_pending {
                 self.mark_ready(student);
             }
             return;
@@ -1205,15 +1266,16 @@ impl Manager {
         // Discard unstarted ops on error, timeout, or cancelled retry; on a clean client
         // close, preserve already-received reliable ops queued ahead of Disconnect so
         // pipelined end-exam summaries and results commit in order.
-        if error.is_some() || matches!(reason, DisconnectReason::HeartbeatTimeout) || had_retry {
+        if error.is_some() || observation.reason == DisconnectReason::HeartbeatTimeout || had_retry
+        {
             slot.pending
                 .retain(|op| op.connection_id() != Some(connection.id));
         }
 
         let lost = LostConnection {
             connection,
-            reason,
-            observed_at,
+            observation,
+            transport_end: Some(current.pending_transport_end()),
             last_seen_at,
             pending_error: error,
             close: None,
@@ -1620,15 +1682,8 @@ impl Manager {
                     },
                 ))
             }
-            PendingOp::RecoverLost(lost) => {
-                let write = BatchWrite::Disconnect {
-                    exam_id: student.exam_id,
-                    oj_user_id: student.oj_user_id,
-                    connection_id: Some(lost.connection.id),
-                    reason: lost.reason,
-                    observed_at: lost.observed_at,
-                    last_seen_at: lost.last_seen_at,
-                };
+            PendingOp::RecoverLost(mut lost) => {
+                let write = lost.disconnect_write();
                 Some((
                     WritePriority::Immediate,
                     write,
@@ -1702,14 +1757,7 @@ impl Manager {
                 }
             }
         }
-        let write = BatchWrite::Disconnect {
-            exam_id: student.exam_id,
-            oj_user_id: student.oj_user_id,
-            connection_id: Some(lost.connection.id),
-            reason: lost.reason,
-            observed_at: lost.observed_at,
-            last_seen_at: lost.last_seen_at,
-        };
+        let write = lost.disconnect_write();
         (
             WritePriority::Immediate,
             write,
@@ -2109,8 +2157,8 @@ impl Manager {
             slot.pending
                 .push_back(PendingOp::Disconnect(LostConnection {
                     connection,
-                    reason: DisconnectReason::Closed,
-                    observed_at: self.exam.now(),
+                    observation: EndObservation::new(&self.exam, DisconnectReason::Closed),
+                    transport_end: None,
                     last_seen_at: None,
                     pending_error: None,
                     close: None,
@@ -2145,6 +2193,7 @@ impl Manager {
             backpressure_paused: false,
             frames: peer.frames,
             close: peer.close,
+            transport_end: peer.transport_end,
             state: requested_state,
             exam_times,
             start: None,
@@ -2236,7 +2285,7 @@ impl Manager {
             if let Some(slot) = self.students.get_mut(&student) {
                 slot.closing = false;
             }
-            let reason = lost.reason;
+            let reason = lost.observation.reason;
             span.in_scope(|| {
                 if let Some((_, Some(err))) = &close {
                     err.log_rejection("WebSocket message rejected");
@@ -2446,8 +2495,8 @@ impl Manager {
                     let last_seen_at = self.heartbeats.take_student(student, current.connection.id);
                     let lost = LostConnection {
                         connection: current.connection,
-                        reason: DisconnectReason::Closed,
-                        observed_at: self.exam.now(),
+                        observation: EndObservation::new(&self.exam, DisconnectReason::Closed),
+                        transport_end: Some(current.pending_transport_end()),
                         last_seen_at,
                         pending_error: None,
                         close: Some((current.close, None)),
