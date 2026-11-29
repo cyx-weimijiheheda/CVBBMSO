@@ -11,6 +11,7 @@ const APPLE_CONFIG: &str = "/private/etc/pf.anchors/com.apple";
 const APPLE_SOURCE: &str = r#"anchor "200.AirDrop/*"
 anchor "250.ApplicationFirewall/*""#;
 const APPLE_CHILDREN: [&str; 2] = ["200.AirDrop", "250.ApplicationFirewall"];
+const PROJECT_SECTIONS: &[&str] = &["rules", "nat", "dummynet", "Tables", "Anchors"];
 const JOURNAL: &str = "/Library/Application Support/com.cvbbmso/managed-pf.v1";
 const FILTER_FILE: &str = "/Library/Application Support/com.cvbbmso/managed-filter.conf";
 const STOCK_SOURCE: &str = r#"scrub-anchor "com.apple/*"
@@ -65,7 +66,7 @@ impl Baseline {
 pub(super) fn authorize(commands: &dyn Commands) -> Result<(), NetworkError> {
     if verify_deployment(commands).is_ok() {
         // The dedicated anchor itself must be reserved even on managed hosts.
-        if empty_sections(commands, ANCHOR, &["rules", "nat", "Tables", "Anchors"])? {
+        if empty_sections(commands, ANCHOR, PROJECT_SECTIONS)? {
             return Ok(());
         }
         return Err(NetworkError::MacosUnsupportedPfConfiguration);
@@ -106,12 +107,10 @@ fn empty_sections(
     sections: &[&str],
 ) -> Result<bool, NetworkError> {
     for section in sections {
-        if !commands
-            .output(PFCTL, &["-a", anchor, "-s", section])?
-            .trim()
-            .is_empty()
-        {
-            return Ok(false);
+        let output = commands.output(PFCTL, &["-a", anchor, "-s", section])?;
+        match (*section, output.trim()) {
+            (_, "") | ("dummynet", "DUMMYNET RULES:") => {}
+            _ => return Ok(false),
         }
     }
     Ok(true)
@@ -152,10 +151,6 @@ fn quiescent(
         .chain(entry)
         .chain(todesk.then_some(TODESK_RULE))
         .chain(apple.then_some(LIVE_APPLE));
-    let expected_anchors = apple
-        .then_some("com.apple")
-        .into_iter()
-        .chain(entry.map(|_| ANCHOR));
     let expected_nat = if apple { LIVE_NAT } else { &[] };
     let status = commands.output(PFCTL, &["-s", "info"])?;
     let references = commands.output(PFCTL, &["-s", "References"])?;
@@ -170,6 +165,12 @@ fn quiescent(
             && lines(&anchors).any(|name| name == "com.todesk")
             && (entry.is_none() || has_anchor)
     } else {
+        // PF can retain the anchor object when a filter-only reload removes
+        // its last reference. Verify the object's sections independently.
+        let expected_anchors = apple
+            .then_some("com.apple")
+            .into_iter()
+            .chain((entry.is_some() || has_anchor).then_some(ANCHOR));
         lines(&anchors).eq(expected_anchors)
     };
     if !lines(&status)
@@ -191,8 +192,7 @@ fn quiescent(
                 || !commands.output(PFCTL, &["-s", "Tables"])?.trim().is_empty()))
         || !commands.output(PFCTL, &["-s", "states"])?.trim().is_empty()
         || (baseline == Baseline::Boot && !apple_dispatch_is_idle(commands)?)
-        || (has_anchor
-            && !empty_sections(commands, ANCHOR, &["rules", "nat", "Tables", "Anchors"])?)
+        || (has_anchor && !empty_sections(commands, ANCHOR, PROJECT_SECTIONS)?)
     {
         return Ok(false);
     }
@@ -298,6 +298,15 @@ mod tests {
     }
 
     fn stock(recorder: &Recorder, entry: Option<&str>) {
+        let anchors = if entry.is_some() {
+            "  com.apple\n  com.cvbbmso.egress"
+        } else {
+            "  com.apple"
+        };
+        stock_with_anchors(recorder, entry, anchors);
+    }
+
+    fn stock_with_anchors(recorder: &Recorder, entry: Option<&str>, anchors: &str) {
         recorder.reply(
             &["-a", "com.apple", "-s", "rules"],
             Ok("anchor \"200.AirDrop/*\" all\nanchor \"250.ApplicationFirewall/*\" all"),
@@ -314,14 +323,7 @@ mod tests {
             format!("{LIVE_SCRUB}\n{LIVE_APPLE}\n")
         };
         recorder.reply(&["-s", "rules"], Ok(&rules));
-        recorder.reply(
-            &["-s", "Anchors"],
-            Ok(if entry.is_some() {
-                "  com.apple\n  com.cvbbmso.egress"
-            } else {
-                "  com.apple"
-            }),
-        );
+        recorder.reply(&["-s", "Anchors"], Ok(anchors));
         recorder.reply(&["-s", "nat"], Ok(&LIVE_NAT.join("\n")));
     }
 
@@ -447,6 +449,131 @@ mod tests {
         assert!(recorder.contents(JOURNAL).is_none());
     }
 
+    const RETAINED_ANCHOR: &str = "  com.apple\n  com.cvbbmso.egress";
+
+    #[test]
+    fn exit_retires_the_lease_and_can_reenter_when_pf_retains_the_empty_anchor() {
+        use super::super::lifecycle::recover_job;
+        use crate::egress::cleanup::Job;
+        use crate::egress::session::HELPER;
+        use crate::egress::state::{Generation, GuardState};
+
+        let recorder = stock_disk();
+        let generation = Generation::allocate(&recorder).unwrap();
+        let job = Job::Lease(generation.clone());
+        Job::schedule(&recorder, &generation, HELPER).unwrap();
+        let label = format!("com.cvbbmso.egress-cleanup.v2.{}", generation.as_str());
+        let definition = format!("/Library/LaunchDaemons/{label}.plist");
+        assert!(recorder.contents(&definition).is_some());
+        state::write(&recorder, &GuardState::new(1234, Some(generation))).unwrap();
+        recorder.write(JOURNAL, STOCK_FILTER).unwrap();
+        recorder.write(FILTER_FILE, MANAGED_FILTER).unwrap();
+        recorder.reply(&["-s", "Anchors"], Ok(RETAINED_ANCHOR));
+        for _ in 0..3 {
+            stock(&recorder, Some(ROOT_RULE));
+        }
+        stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
+
+        assert_eq!(recover_job(&recorder, &job), Ok(()));
+        assert!(state::read(&recorder).unwrap().is_none());
+        assert!(Job::pending(&recorder).unwrap().is_none());
+        assert!(recorder.contents(&definition).is_none());
+        assert!(recorder.contents(FILTER_FILE).is_none());
+        assert!(recorder.contents(JOURNAL).is_none());
+        let domain = format!("system/{label}");
+        assert!(
+            recorder
+                .calls()
+                .iter()
+                .any(|call| matches!(call, Call::Run(program, args)
+            if program == "/bin/launchctl" && args == &["bootout", domain.as_str()]))
+        );
+
+        stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
+        stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
+        stock(&recorder, Some(ROOT_RULE));
+        assert_eq!(activate(&recorder), Ok(()));
+        assert_eq!(recorder.contents(JOURNAL).as_deref(), Some(STOCK_FILTER));
+    }
+
+    #[test]
+    fn recover_finishes_an_already_restored_filter_without_reloading_it() {
+        use super::super::lifecycle::recover;
+        use crate::egress::cleanup::Job;
+        use crate::egress::state::GuardState;
+
+        let recorder = stock_disk();
+        state::write(&recorder, &GuardState::new(1234, None)).unwrap();
+        let definition = "/Library/LaunchDaemons/com.cvbbmso.egress-cleanup.plist";
+        recorder.write(definition, "old definition").unwrap();
+        recorder.write(JOURNAL, STOCK_FILTER).unwrap();
+        recorder.write(FILTER_FILE, STOCK_FILTER).unwrap();
+        recorder.reply(&["-s", "Anchors"], Ok(RETAINED_ANCHOR));
+        stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
+
+        assert_eq!(recover(&recorder), Ok(()));
+        assert!(state::read(&recorder).unwrap().is_none());
+        assert!(Job::pending(&recorder).unwrap().is_none());
+        assert!(recorder.contents(definition).is_none());
+        assert!(recorder.contents(FILTER_FILE).is_none());
+        assert!(recorder.contents(JOURNAL).is_none());
+        let observed = recorder.calls();
+        assert!(
+            observed
+                .iter()
+                .all(|call| !matches!(call, Call::Run(program, _) if program == PFCTL))
+        );
+        assert_eq!(restore(&recorder), Ok(()));
+        assert_eq!(recorder.calls(), observed);
+    }
+
+    #[test]
+    fn a_retained_anchor_does_not_admit_active_or_unrecognized_pf_state() {
+        for (section, content) in [
+            ("rules", "pass in all"),
+            ("nat", "rdr pass on en0 all"),
+            ("dummynet", "DUMMYNET RULES:\ndummynet in all pipe 1"),
+            ("Tables", "external_table"),
+            ("Anchors", "external_child"),
+        ] {
+            let recorder = stock_disk();
+            stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
+            recorder.reply(&["-a", ANCHOR, "-s", section], Ok(content));
+            assert_eq!(
+                quiescent(&recorder, Baseline::Boot, None),
+                Ok(false),
+                "{section}"
+            );
+        }
+
+        for (section, content) in [
+            ("info", "Status: Enabled"),
+            ("References", "101 External PF client 4 0 days 00:00:05"),
+            ("states", "all tcp 192.0.2.1:12345 -> 192.0.2.2:443"),
+        ] {
+            let recorder = stock_disk();
+            recorder.reply(&["-s", section], Ok(content));
+            stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
+            assert_eq!(
+                quiescent(&recorder, Baseline::Boot, None),
+                Ok(false),
+                "{section}"
+            );
+        }
+
+        let recorder = stock_disk();
+        stock_with_anchors(&recorder, None, "com.apple\ncom.cvbbmso.egress\nexternal");
+        assert_eq!(quiescent(&recorder, Baseline::Boot, None), Ok(false));
+
+        let recorder = stock_disk();
+        recorder.reply(
+            &["-a", "com.apple", "-s", "Anchors"],
+            Ok("200.AirDrop\n250.ApplicationFirewall\nv6only"),
+        );
+        stock_with_anchors(&recorder, None, RETAINED_ANCHOR);
+        assert_eq!(quiescent(&recorder, Baseline::Boot, None), Ok(false));
+    }
+
     #[test]
     fn recovery_retries_the_old_managed_entry_before_retiring_its_lease() {
         use super::super::lifecycle::recover_job;
@@ -570,7 +697,7 @@ mod tests {
         }
         for _ in 0..3 {
             recorder.reply(&["-s", "rules"], Ok(""));
-            recorder.reply(&["-s", "Anchors"], Ok(""));
+            recorder.reply(&["-s", "Anchors"], Ok(ANCHOR));
         }
         recorder.reply(&["-s", "rules"], Ok(ROOT_RULE));
         recorder.reply(&["-s", "Anchors"], Ok(ANCHOR));

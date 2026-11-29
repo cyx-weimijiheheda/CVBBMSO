@@ -3,8 +3,9 @@
 
 mod console;
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Stdout, Write};
+use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -31,6 +32,7 @@ pub(super) const HELPER: &str =
 const DIRECTORY: &str = "/Library/Application Support/com.cvbbmso-client";
 const SOCKET: &str = "/Library/Application Support/com.cvbbmso-client/session.sock";
 const LOCK: &str = "/Library/Application Support/com.cvbbmso-client/session.lock";
+const INSTALLER_LOCK_FD: RawFd = 9;
 const STARTUP: Duration = Duration::from_secs(120);
 const ADMISSION: Duration = Duration::from_secs(45);
 const OPERATION: Duration = Duration::from_secs(60);
@@ -245,7 +247,33 @@ fn take_session_lock() -> Result<File, NetworkError> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(LOCK)
         .map_err(|_| NetworkError::Io)?;
-    state::check_protected(Path::new(LOCK), false)?;
+    check_session_lock(file)
+}
+
+fn installer_session_lock() -> Result<File, NetworkError> {
+    console::protected(Path::new(DIRECTORY), true)?;
+    // SAFETY: FD 9 is reserved for the installer's inherited lock. Check it
+    // exists and keep it out of subprocesses before taking local ownership.
+    if unsafe { libc::fcntl(INSTALLER_LOCK_FD, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(NetworkError::MacosUntrustedInstallation);
+    }
+    // SAFETY: fcntl succeeded. This single-threaded entry point has not
+    // wrapped FD 9 elsewhere. Closing it leaves the installer's copy locked.
+    check_session_lock(unsafe { File::from_raw_fd(INSTALLER_LOCK_FD) })
+}
+
+fn check_session_lock(file: File) -> Result<File, NetworkError> {
+    let path = Path::new(LOCK);
+    state::check_protected(path, false)?;
+    let expected = fs::symlink_metadata(path).map_err(|_| NetworkError::Io)?;
+    lock_session_file(file, &expected)
+}
+
+fn lock_session_file(file: File, expected: &Metadata) -> Result<File, NetworkError> {
+    let actual = file.metadata().map_err(|_| NetworkError::Io)?;
+    if !expected.is_file() || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+        return Err(NetworkError::MacosUntrustedInstallation);
+    }
     state::lock_exclusive(&file, Duration::ZERO).map_err(|_| NetworkError::MacosBusy)?;
     Ok(file)
 }
@@ -446,18 +474,20 @@ fn run_command(args: &[String]) -> Result<(), NetworkError> {
         [mode] if mode == "status" => check_installation().map(|policy| {
             println!("Installation verified. Monitor: {}", policy.server_origin);
         }),
-        [mode] if mode == "recover" => {
-            let _lock = take_session_lock()?;
-            macos::prepare()?;
-            remove_socket()?;
-            println!("No session is active. Stale PF recovery completed.");
-            Ok(())
-        }
+        [mode] if mode == "recover" => recover(take_session_lock()?),
+        [mode] if mode == "--recover-installed" => recover(installer_session_lock()?),
         [mode, uid] if mode == "--launch-client" => {
             console::exec_app(uid.parse().map_err(|_| NetworkError::PermissionDenied)?)
         }
         _ => macos::run_watchdog(args),
     }
+}
+
+fn recover(_lock: File) -> Result<(), NetworkError> {
+    macos::prepare()?;
+    remove_socket()?;
+    println!("No session is active. Stale PF recovery completed.");
+    Ok(())
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, NetworkError> {
@@ -687,5 +717,26 @@ mod tests {
             assert!(cleaned.get());
             assert_eq!(checks.get(), if operation == VERIFY { 2 } else { 1 });
         }
+    }
+
+    #[test]
+    fn installer_recovery_keeps_the_installers_lock_and_rejects_other_descriptions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.lock");
+        let installer = File::create(&path).unwrap();
+        let expected = installer.metadata().unwrap();
+        let unrelated = File::create(directory.path().join("another.lock")).unwrap();
+
+        assert!(matches!(
+            lock_session_file(unrelated, &expected),
+            Err(NetworkError::MacosUntrustedInstallation)
+        ));
+        state::lock_exclusive(&installer, Duration::ZERO).unwrap();
+        let inherited = lock_session_file(installer.try_clone().unwrap(), &expected).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            lock_session_file(File::open(&path).unwrap(), &expected),
+            Err(NetworkError::MacosBusy)
+        ));
     }
 }
