@@ -76,7 +76,17 @@
           <label>考生<select id="student-select" aria-label="筛选考生"></select></label>
           <button type="button" id="refresh-evidence">刷新</button>
         </div>
-        <h3>异常记录</h3><ul id="incidents" class="records"></ul>
+        <div class="section-heading event-heading">
+          <h3>异常记录</h3>
+          <span id="incident-refresh-status" class="muted"></span>
+        </div>
+        <div id="incident-pagination" class="event-pagination" role="group" aria-label="异常记录分页" hidden>
+          <button type="button" id="incident-latest">回到最新</button>
+          <button type="button" id="incident-newer">上一页</button>
+          <span id="incident-page-number" aria-live="polite"></span>
+          <button type="button" id="incident-older">下一页</button>
+        </div>
+        <ul id="incidents" class="records"></ul>
         <div class="section-heading event-heading">
           <h3>可靠事件</h3>
           <label id="event-sort-label" hidden>排序

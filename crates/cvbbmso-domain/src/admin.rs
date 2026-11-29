@@ -21,6 +21,7 @@ use crate::{
 };
 
 const EVENT_PAGE_SIZE: usize = 20;
+const INCIDENT_PAGE_SIZE: usize = 20;
 
 /// A management operation to perform against the shared exam database.
 #[derive(Debug, Clone, Serialize)]
@@ -142,6 +143,17 @@ pub enum AdminOperation {
         /// The optional inclusive upper bound on occurrence time.
         until: Option<OffsetDateTime>,
     },
+    /// Reads incidents in descending occurrence order within a write snapshot.
+    IncidentsPage {
+        /// The ID of the exam.
+        exam_id: Uuid,
+        /// Restricts the results to an Accoding user when present.
+        oj_user_id: Option<i64>,
+        /// ID of the final incident on the previous page.
+        before: Option<Uuid>,
+        /// Maximum write ID from the same snapshot, including when revisiting its first page.
+        snapshot: Option<i64>,
+    },
     /// Looks up an incident by ID.
     IncidentsShow {
         /// The ID of the incident.
@@ -206,6 +218,15 @@ pub enum AdminOutput {
     },
     /// The matching incidents in occurrence order.
     Incidents(Vec<IncidentRecord>),
+    /// A bounded page of incidents in descending occurrence order.
+    IncidentPage {
+        /// The incidents in this page.
+        items: Vec<IncidentRecord>,
+        /// The exclusive bound for the next older page, if any.
+        next_before: Option<Uuid>,
+        /// Maximum write ID visible when this snapshot was created.
+        snapshot: i64,
+    },
     /// A single incident record.
     Incident(IncidentRecord),
     /// The reported recording summary.
@@ -580,13 +601,13 @@ async fn query(
             .list(tx)
             .await
         }
-        AdminOperation::IncidentsShow { incident_id } => {
-            let incident = incident::Entity::find_by_id(incident_id.to_string())
-                .one(tx)
-                .await?
-                .ok_or(DomainError::NotFound)?;
-            Ok(AdminOutput::Incident(incident.try_into()?))
-        }
+        AdminOperation::IncidentsPage {
+            exam_id,
+            oj_user_id,
+            before,
+            snapshot,
+        } => incidents_page(tx, exam_id, oj_user_id, before, snapshot).await,
+        AdminOperation::IncidentsShow { incident_id } => incident_by_id(tx, incident_id).await,
         AdminOperation::RecordingsShow {
             exam_id,
             oj_user_id,
@@ -778,7 +799,10 @@ struct IncidentFilter {
 }
 
 impl IncidentFilter {
-    async fn list(self, tx: &DatabaseTransaction) -> Result<AdminOutput, DomainError> {
+    async fn select(
+        self,
+        tx: &DatabaseTransaction,
+    ) -> Result<sea_orm::Select<incident::Entity>, DomainError> {
         use incident::Column;
 
         let exam_id = self.exam_id.to_string();
@@ -796,7 +820,7 @@ impl IncidentFilter {
         let until = self.until.map(db::input_time).transpose()?;
         db::exam(tx, &exam_id).await?;
 
-        let incidents = incident::Entity::find()
+        Ok(incident::Entity::find()
             .filter(Column::ExamId.eq(exam_id))
             .apply_if(self.oj_user_id, |query, user| {
                 query.filter(Column::OjUserId.eq(user))
@@ -807,7 +831,15 @@ impl IncidentFilter {
             })
             .apply_if(until, |query, until| {
                 query.filter(Column::OccurredAt.lte(until))
-            })
+            }))
+    }
+
+    async fn list(self, tx: &DatabaseTransaction) -> Result<AdminOutput, DomainError> {
+        use incident::Column;
+
+        let incidents = self
+            .select(tx)
+            .await?
             .order_by_asc(Column::OccurredAt)
             .order_by_asc(Column::IncidentId)
             .all(tx)
@@ -817,6 +849,87 @@ impl IncidentFilter {
             .collect::<Result<_, _>>()?;
         Ok(AdminOutput::Incidents(incidents))
     }
+}
+
+async fn incidents_page(
+    tx: &DatabaseTransaction,
+    exam_id: Uuid,
+    oj_user_id: Option<i64>,
+    before: Option<Uuid>,
+    snapshot: Option<i64>,
+) -> Result<AdminOutput, DomainError> {
+    use incident::Column;
+
+    if snapshot.is_some_and(|id| id < 0) || (before.is_some() && snapshot.unwrap_or(0) == 0) {
+        return Err(DomainError::InvalidInput);
+    }
+    let query = IncidentFilter {
+        exam_id,
+        oj_user_id,
+        kind: None,
+        since: None,
+        until: None,
+    }
+    .select(tx)
+    .await?;
+    let latest = incident::Entity::find()
+        .select_only()
+        .column(Column::WriteId)
+        .order_by_desc(Column::WriteId)
+        .limit(1)
+        .into_tuple::<i64>()
+        .one(tx)
+        .await?
+        .unwrap_or_default();
+    let snapshot = snapshot.unwrap_or(latest);
+    if snapshot > latest {
+        return Err(DomainError::InvalidInput);
+    }
+    let mut query = query.filter(Column::WriteId.lte(snapshot));
+    if let Some(before) = before {
+        let before = before.to_string();
+        let occurred_at = query
+            .clone()
+            .select_only()
+            .column(Column::OccurredAt)
+            .filter(Column::IncidentId.eq(&before))
+            .into_tuple::<String>()
+            .one(tx)
+            .await?
+            .ok_or(DomainError::InvalidInput)?;
+        let order = Expr::tuple([Expr::col(Column::OccurredAt), Expr::col(Column::IncidentId)]);
+        query = query.filter(order.lt(Expr::tuple([Expr::val(occurred_at), Expr::val(before)])));
+    }
+    let mut rows = query
+        .order_by_desc(Column::OccurredAt)
+        .order_by_desc(Column::IncidentId)
+        .limit(INCIDENT_PAGE_SIZE as u64 + 1)
+        .all(tx)
+        .await?;
+    let has_older = rows.len() > INCIDENT_PAGE_SIZE;
+    rows.truncate(INCIDENT_PAGE_SIZE);
+    let items: Vec<_> = rows
+        .into_iter()
+        .map(IncidentRecord::try_from)
+        .collect::<Result<_, _>>()?;
+    let next_before = items.last().filter(|_| has_older).map(|item| item.id);
+    Ok(AdminOutput::IncidentPage {
+        items,
+        next_before,
+        snapshot,
+    })
+}
+
+async fn incident_by_id(
+    tx: &DatabaseTransaction,
+    incident_id: Uuid,
+) -> Result<AdminOutput, DomainError> {
+    let incident = incident::Entity::find()
+        .filter(incident::Column::IncidentId.eq(incident_id.to_string()))
+        .one(tx)
+        .await?
+        .ok_or(DomainError::NotFound)?;
+    Ok(AdminOutput::Incident(incident.try_into()?))
 }
 
 async fn recording(tx: &DatabaseTransaction, key: &StudentKey) -> Result<AdminOutput, DomainError> {

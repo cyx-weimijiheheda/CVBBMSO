@@ -23,6 +23,7 @@ let session = null;
 let selection = null;
 let evidenceRequest = null;
 let eventState = null;
+let incidentState = null;
 let view = "exams";
 
 function node(tag, text) {
@@ -282,9 +283,12 @@ async function refreshRoster(force = false) {
 
 function clearEvidence(message) {
   eventState = null;
-  element("event-pagination").hidden = true;
+  incidentState = null;
+  for (const kind of ["event", "incident"]) {
+    element(`${kind}-pagination`).hidden = true;
+    element(`${kind}-refresh-status`).textContent = "";
+  }
   element("event-sort-label").hidden = true;
-  element("event-refresh-status").textContent = "";
   element("incidents").replaceChildren(node("li", message));
   element("events").replaceChildren(node("li", message));
   element("recording").textContent = message;
@@ -302,32 +306,40 @@ async function loadEvidence({ keepPage = false } = {}) {
   evidenceRequest = marker;
   if (!current) return clearEvidence("请先选择考试");
   const id = element("student-select").value;
-  const query = id ? `?oj_user_id=${id}` : "";
   const studentPath = `/exams/${current.id}/students/${id}`;
   const eventPath = `${studentPath}/events`;
-  const keepEvents = keepPage && eventState?.path === eventPath;
-  if (!keepEvents) clearEvidence("正在加载…");
-  if (id && !keepEvents) {
-    const sort = element("event-sort").value;
-    eventState = { path: eventPath, sort, cursors: [null], next: null, snapshot: null, identity: evidenceIdentity(id, new Map()) };
-    element("event-sort-label").hidden = false;
-    loadEventPage();
-  } else if (keepEvents) {
-    loadEventPage();
-  } else {
-    element("events").replaceChildren(node("li", "选择一位考生以查看事件"));
+  const incidentPath = `/exams/${current.id}/incidents/page`;
+  const sort = element("event-sort").value;
+  const keepEvents = keepPage && eventState?.path === eventPath && eventState.sort === sort;
+  const keepIncidents = keepPage && incidentState?.path === incidentPath && incidentState.user === id;
+
+  if (!keepIncidents) {
+    incidentState = { path: incidentPath, user: id, cursors: [null], next: null, snapshot: null, followingLatest: true, identities: new Map() };
+    element("incidents").replaceChildren(node("li", "正在加载…"));
   }
+  loadIncidentPage();
+
+  if (!keepEvents) {
+    element("event-pagination").hidden = true;
+    element("event-refresh-status").textContent = "";
+    element("event-sort-label").hidden = !id;
+    eventState = id ? { path: eventPath, sort, cursors: [null], next: null, snapshot: null, identity: evidenceIdentity(id, new Map()) } : null;
+    element("events").replaceChildren(node("li", id ? "正在加载…" : "选择一位考生以查看事件"));
+  }
+  if (eventState) loadEventPage();
+
+  if (!keepPage) element("recording").textContent = "正在加载…";
   try {
-    const [incidents, recording, students] = await Promise.all([
-      request(`/exams/${current.id}/incidents${query}`),
+    const [recording, students] = await Promise.all([
       id ? request(`${studentPath}/recording`, { allowMissing: true }) : null,
       request(`/exams/${current.id}/student-identities`),
     ]);
     if (current !== selection || marker !== evidenceRequest) return;
     const identities = new Map(students.map((student) => [student.oj_user_id, student]));
-    element("incidents").replaceChildren(...(incidents.length ? incidents.map((item) => node("li",
-      `${formatTime(item.occurred_at)} · ${evidenceIdentity(item.oj_user_id, identities)} · ${item.source === "server" ? "服务端" : "客户端"} · ${item.kind}${item.detail ? ` · ${item.detail}` : ""}`
-    )) : [node("li", "暂无异常记录")]));
+    incidentState.identities = identities;
+    for (const label of element("incidents").querySelectorAll("[data-user-id]")) {
+      label.textContent = evidenceIdentity(label.dataset.userId, identities);
+    }
     if (id && eventState?.path === eventPath) {
       eventState.identity = evidenceIdentity(id, identities);
       for (const label of element("events").querySelectorAll(".event-identity")) {
@@ -337,20 +349,72 @@ async function loadEvidence({ keepPage = false } = {}) {
     element("recording").textContent = recording ? `${recording.segment_count} 个分片 · SHA-256：${recording.merged_sha256}` : id ? "暂无录像摘要" : "选择一位考生以查看录像摘要";
   } catch (error) {
     if (current !== selection || marker !== evidenceRequest) return;
-    element("incidents").replaceChildren(node("li", "读取失败，可点击刷新重试"));
     element("recording").textContent = "读取失败，可点击刷新重试";
     report(error);
   }
 }
 
-function renderEventControls(state, message) {
+function renderPageControls(kind, state, message) {
   const page = state.cursors.length;
-  element("event-pagination").hidden = !state.loaded;
-  element("event-page-number").textContent = `第 ${page} 页`;
-  element("event-latest").disabled = page === 1 || state.navigating;
-  element("event-newer").disabled = page === 1 || state.navigating;
-  element("event-older").disabled = !state.next || state.navigating;
-  element("event-refresh-status").textContent = message;
+  element(`${kind}-pagination`).hidden = !state.loaded;
+  element(`${kind}-page-number`).textContent = `第 ${page} 页`;
+  element(`${kind}-latest`).disabled = (page === 1 && state.followingLatest !== false) || state.navigating;
+  element(`${kind}-newer`).disabled = page === 1 || state.navigating;
+  element(`${kind}-older`).disabled = !state.next || state.navigating;
+  element(`${kind}-refresh-status`).textContent = message;
+}
+
+function renderIncidents(items, state) {
+  const rendered = items.map((item) => item.id).join(",");
+  if (rendered === state.rendered) return;
+  const rows = items.map((item) => {
+    const entry = node("li", formatTime(item.occurred_at));
+    const label = node("span", evidenceIdentity(item.oj_user_id, state.identities));
+    label.dataset.userId = item.oj_user_id;
+    const source = item.source === "server" ? "服务端" : "客户端";
+    entry.append(" · ", label, ` · ${source} · ${item.kind}${item.detail ? ` · ${item.detail}` : ""}`);
+    return entry;
+  });
+  element("incidents").replaceChildren(...(rows.length ? rows : [node("li", "暂无异常记录")]));
+  state.rendered = rendered;
+}
+
+async function loadIncidentPage(cursors, automatic = false) {
+  const state = incidentState;
+  if (!state || state.navigating || (automatic && state.pending)) return;
+  // A previous-page click keeps the snapshot even when it returns to page one.
+  const target = cursors === null ? [null] : cursors ?? state.cursors;
+  const followingLatest = cursors === null || (cursors === undefined && state.followingLatest);
+  const snapshot = followingLatest ? null : state.snapshot;
+  const marker = {};
+  state.pending = marker;
+  state.navigating = !automatic;
+  if (!automatic) renderPageControls("incident", state, "正在加载异常记录…");
+  let message = followingLatest ? "发生时间倒序 · 每 5 秒刷新" : "发生时间倒序 · 历史快照不自动刷新";
+  try {
+    const query = new URLSearchParams();
+    if (state.user) query.set("oj_user_id", state.user);
+    if (target.at(-1)) query.set("before", target.at(-1));
+    if (snapshot !== null) query.set("snapshot", snapshot);
+    const page = await request(`${state.path}?${query}`);
+    if (state !== incidentState || marker !== state.pending) return;
+    renderIncidents(page.items, state);
+    state.cursors = target;
+    state.next = page.next_before;
+    state.snapshot = page.snapshot;
+    state.followingLatest = followingLatest;
+    state.loaded = true;
+  } catch (error) {
+    if (state !== incidentState || marker !== state.pending) return;
+    message = state.loaded ? "刷新失败 · 保留上次结果" : "读取失败 · 可点击刷新重试";
+    if (!state.loaded) element("incidents").replaceChildren(node("li", message));
+  } finally {
+    if (state === incidentState && marker === state.pending) {
+      state.pending = null;
+      state.navigating = false;
+      renderPageControls("incident", state, message);
+    }
+  }
 }
 
 function renderEvents(items, automatic, identity) {
@@ -396,7 +460,7 @@ async function loadEventPage(cursors, automatic = false) {
   state.navigating = !automatic;
   const order = state.sort === "sequence" ? "事件序号倒序" : "接收时间倒序";
   const status = before ? `${order} · 历史页不自动刷新` : `${order} · 每 5 秒刷新`;
-  if (!automatic) renderEventControls(state, "正在加载事件…");
+  if (!automatic) renderPageControls("event", state, "正在加载事件…");
   let message = status;
   try {
     const query = new URLSearchParams({ sort: state.sort });
@@ -422,7 +486,7 @@ async function loadEventPage(cursors, automatic = false) {
     if (state === eventState && marker === state.pending) {
       state.pending = null;
       state.navigating = false;
-      renderEventControls(state, message);
+      renderPageControls("event", state, message);
     }
   }
 }
@@ -520,7 +584,10 @@ element("refresh-dashboard").addEventListener("click", refreshDashboard);
 element("exam-select").addEventListener("change", chooseExam);
 element("student-select").addEventListener("change", () => loadEvidence());
 element("refresh-evidence").addEventListener("click", () => loadEvidence({ keepPage: true }));
-element("event-sort").addEventListener("change", () => loadEvidence());
+element("event-sort").addEventListener("change", () => loadEvidence({ keepPage: true }));
+element("incident-latest").addEventListener("click", () => loadIncidentPage(null));
+element("incident-newer").addEventListener("click", () => loadIncidentPage(incidentState.cursors.slice(0, -1)));
+element("incident-older").addEventListener("click", () => loadIncidentPage([...incidentState.cursors, incidentState.next]));
 element("event-latest").addEventListener("click", () => loadEventPage([null]));
 element("event-newer").addEventListener("click", () => loadEventPage(eventState.cursors.slice(0, -1)));
 element("event-older").addEventListener("click", () => loadEventPage([...eventState.cursors, eventState.next]));
@@ -535,4 +602,5 @@ setInterval(() => {
   if (document.hidden) return;
   if (selection) refreshRoster().catch(report);
   if (view === "evidence" && eventState?.cursors.length === 1) loadEventPage(undefined, true);
+  if (view === "evidence" && incidentState?.followingLatest) loadIncidentPage(undefined, true);
 }, 5000);

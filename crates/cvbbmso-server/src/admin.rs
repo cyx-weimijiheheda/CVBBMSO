@@ -8,12 +8,13 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
-use cvbbmso_domain::{AdminOperation, AdminOutput, DomainError};
+use cvbbmso_domain::{AdminOperation, AdminOutput, DomainError, IncidentRecord};
 use cvbbmso_protocol::admin::{
     CreateExam, CreatedExam, ErrorResponse, Event, EventPage, EventPageQuery, ExamDetail,
     ImportParticipants, ImportStudentEnrollments, ImportedParticipants, Incident, IncidentFilter,
     RosterEntry, StudentEnrollment, StudentIdentity, StudentStatus,
 };
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -89,6 +90,7 @@ pub(crate) fn router(hub: Hub, token: Token) -> Router {
             axum::routing::delete(remove),
         )
         .route("/exams/{exam_id}/incidents", get(incidents))
+        .route("/exams/{exam_id}/incidents/page", get(incidents_page))
         .route("/exams/{exam_id}/students/{oj_user_id}/events", get(events))
         .route(
             "/exams/{exam_id}/students/{oj_user_id}/recording",
@@ -332,6 +334,38 @@ async fn incidents(
     .await
 }
 
+#[derive(Deserialize)]
+struct IncidentPageQuery {
+    oj_user_id: Option<i64>,
+    before: Option<Uuid>,
+    snapshot: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct IncidentPage {
+    items: Vec<Incident>,
+    next_before: Option<Uuid>,
+    snapshot: String,
+}
+
+async fn incidents_page(
+    State(hub): State<Hub>,
+    Path(exam_id): Path<Uuid>,
+    query: Result<Query<IncidentPageQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, AdminError> {
+    let Query(query) = query.map_err(|_| AdminError::INVALID)?;
+    execute(
+        &hub,
+        AdminOperation::IncidentsPage {
+            exam_id,
+            oj_user_id: query.oj_user_id,
+            before: query.before,
+            snapshot: query.snapshot,
+        },
+    )
+    .await
+}
+
 async fn events(
     State(hub): State<Hub>,
     Path((exam_id, oj_user_id)): Path<(Uuid, i64)>,
@@ -451,19 +485,18 @@ async fn execute(hub: &Hub, operation: AdminOperation) -> Result<Response, Admin
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        AdminOutput::Incidents(items) => Json(
-            items
-                .into_iter()
-                .map(|item| Incident {
-                    id: item.id,
-                    oj_user_id: item.oj_user_id.to_string(),
-                    source: item.source,
-                    kind: item.kind,
-                    occurred_at: item.occurred_at,
-                    detail: item.detail,
-                })
-                .collect::<Vec<_>>(),
-        )
+        AdminOutput::Incidents(items) => {
+            Json(items.into_iter().map(incident).collect::<Vec<_>>()).into_response()
+        }
+        AdminOutput::IncidentPage {
+            items,
+            next_before,
+            snapshot,
+        } => Json(IncidentPage {
+            items: items.into_iter().map(incident).collect(),
+            next_before,
+            snapshot: snapshot.to_string(),
+        })
         .into_response(),
         AdminOutput::EventPage {
             items,
@@ -485,6 +518,17 @@ async fn execute(hub: &Hub, operation: AdminOperation) -> Result<Response, Admin
         AdminOutput::Recording(summary) => Json(summary).into_response(),
         _ => return Err(AdminError::INTERNAL),
     })
+}
+
+fn incident(item: IncidentRecord) -> Incident {
+    Incident {
+        id: item.id,
+        oj_user_id: item.oj_user_id.to_string(),
+        source: item.source,
+        kind: item.kind,
+        occurred_at: item.occurred_at,
+        detail: item.detail,
+    }
 }
 
 #[cfg(test)]

@@ -1132,12 +1132,12 @@ async fn migrations_create_the_final_tables() {
             .await
             .unwrap()
             .len(),
-        5
+        6
     );
     let tables = database
         .query_all_raw(Statement::from_string(
             sea_orm::DbBackend::Sqlite,
-            "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
         ))
         .await
         .unwrap();
@@ -1166,8 +1166,8 @@ async fn event_write_id_migration_preserves_existing_evidence() {
     fixture.connect(ready()).await;
     fixture.receive(incident_event(1, time(START))).await;
     let database = fixture.service.admin().0.writer;
-    Migrator::down(&database, Some(1)).await.unwrap();
-    Migrator::up(&database, Some(1)).await.unwrap();
+    Migrator::down(&database, Some(2)).await.unwrap();
+    Migrator::up(&database, Some(2)).await.unwrap();
 
     fixture.receive(incident_event(2, time(START))).await;
     let AdminOutput::EventPage {
@@ -1192,6 +1192,55 @@ async fn event_write_id_migration_preserves_existing_evidence() {
 }
 
 #[tokio::test]
+async fn incident_write_id_migration_preserves_ids_and_insert_order() {
+    use migration::{Migrator, MigratorTrait};
+    use sea_orm::{DbBackend, Statement};
+
+    let fixture = Fixture::memory().await;
+    fixture.connect(ready()).await;
+    fixture.receive(incident_event(1, time(START + 1))).await;
+    fixture.receive(incident_event(2, time(START))).await;
+    let database = fixture.service.admin().0.writer;
+    let read_ids = || async {
+        database
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT write_id, incident_id FROM incidents ORDER BY write_id",
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get_by_index::<i64>(0).unwrap(),
+                    row.try_get_by_index::<String>(1).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let existing = read_ids().await;
+    assert_eq!(existing.len(), 2);
+    Migrator::down(&database, Some(1)).await.unwrap();
+    Migrator::up(&database, Some(1)).await.unwrap();
+    assert_eq!(read_ids().await, existing);
+    fixture.receive(incident_event(3, time(START))).await;
+    let inserted = read_ids().await;
+    assert_eq!(inserted.len(), 3);
+    assert_eq!(&inserted[..2], existing.as_slice());
+    assert!(inserted[2].0 > existing[1].0);
+
+    let incident_id = existing[0].1.parse().unwrap();
+    let AdminOutput::Incident(record) = fixture
+        .admin(AdminOperation::IncidentsShow { incident_id })
+        .await
+    else {
+        panic!("expected incident by its original ID");
+    };
+    assert_eq!(record.id, incident_id);
+    assert_eq!(record.occurred_at, time(START + 1));
+}
+
+#[tokio::test]
 async fn student_enrollment_migration_preserves_numeric_enrollments_and_runtime() {
     use migration::{Migrator, MigratorTrait};
 
@@ -1203,7 +1252,7 @@ async fn student_enrollment_migration_preserves_numeric_enrollments_and_runtime(
     let fixture = Fixture::open(&url).await;
     let exam_id = fixture.exam;
     let admin = fixture.service.admin();
-    Migrator::down(&admin.0.writer, Some(2)).await.unwrap();
+    Migrator::down(&admin.0.writer, Some(3)).await.unwrap();
     fixture.connect(ready()).await;
     fixture.service.close().await.unwrap();
 

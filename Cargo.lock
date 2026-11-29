@@ -1301,6 +1301,7 @@ dependencies = [
  "cvbbmso-protocol",
  "futures-util",
  "sea-orm",
+ "serde",
  "serde_json",
  "subtle",
  "tempfile",

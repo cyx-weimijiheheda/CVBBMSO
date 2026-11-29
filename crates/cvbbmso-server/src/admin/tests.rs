@@ -171,10 +171,17 @@ async fn admin_routes_require_bearer_before_reading_or_mutating() {
         Some("Bearer bad".into()),
         Some(format!("Bearer {}", "b".repeat(TOKEN_LENGTH))),
     ] {
-        for method in [Method::GET, Method::POST] {
+        for (method, path) in [
+            (Method::GET, "/api/admin/exams"),
+            (Method::POST, "/api/admin/exams"),
+            (
+                Method::GET,
+                "/api/admin/exams/00000000-0000-0000-0000-000000000001/incidents/page?before=invalid",
+            ),
+        ] {
             let mut request = Request::builder()
                 .method(method)
-                .uri("/api/admin/exams")
+                .uri(path)
                 .header(header::COOKIE, "connect.sid=student-session");
             if let Some(value) = &authorization {
                 request = request.header(header::AUTHORIZATION, value);
@@ -471,6 +478,164 @@ async fn exposes_incident_and_event_evidence_but_no_recording_when_missing() {
             .await,
         (StatusCode::NOT_FOUND, json!({"code": "NOT_FOUND"}))
     );
+}
+
+async fn append_incident(
+    fixture: &Fixture,
+    exam_id: Uuid,
+    oj_user_id: i64,
+    seq: i64,
+    seconds: i64,
+) {
+    fixture
+        .exam
+        .receive(
+            exam_id,
+            oj_user_id,
+            ClientMessage::Event {
+                seq,
+                event: ExamEvent::Incident(ClientIncident {
+                    code: IncidentCode::NavigationDenied,
+                    occurred_at: now() + time::Duration::seconds(seconds),
+                    detail: Some(seq.to_string()),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn get_incident_page(fixture: &Fixture, path: &str) -> Value {
+    let (status, page) = fixture.request(Method::GET, path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    page
+}
+
+#[tokio::test]
+async fn incident_pages_use_occurrence_order_and_a_stable_insert_snapshot() {
+    let fixture = Fixture::new().await;
+    let exam_id = fixture.create().await;
+    let list = format!("/exams/{exam_id}/incidents");
+    let path = format!("{list}/page");
+    assert_eq!(
+        get_incident_page(&fixture, &path).await,
+        json!({"items": [], "next_before": null, "snapshot": "0"})
+    );
+
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/exams/{exam_id}/participants"),
+            Some(json!({"oj_user_ids": ["12"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture.connect(exam_id, 12).await;
+    // The boundary of the first page falls inside the 24-row timestamp tie.
+    for seq in 1..=42 {
+        let seconds = if seq <= 18 { 1 } else { 2 };
+        append_incident(&fixture, exam_id, 12, seq, seconds).await;
+    }
+
+    let (status, legacy) = fixture.request(Method::GET, &list, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let snapshot_rows = legacy.as_array().unwrap();
+    assert_eq!(snapshot_rows.len(), 42);
+    let display_order = |row: &Value| {
+        (
+            OffsetDateTime::parse(row["occurred_at"].as_str().unwrap(), &Rfc3339).unwrap(),
+            row["id"].as_str().unwrap().parse::<Uuid>().unwrap(),
+        )
+    };
+    assert!(
+        snapshot_rows
+            .windows(2)
+            .all(|rows| display_order(&rows[0]) < display_order(&rows[1]))
+    );
+    let expected: Vec<_> = snapshot_rows.iter().rev().cloned().collect();
+
+    let mut page = get_incident_page(&fixture, &path).await;
+    let snapshot = page["snapshot"].as_str().unwrap().to_owned();
+    assert_eq!(page["items"], json!(expected[..20]));
+    let mut all = page["items"].as_array().unwrap().clone();
+
+    // Later inserts can sort before, inside, or after the current snapshot.
+    append_incident(&fixture, exam_id, 12, 43, 4).await;
+    append_incident(&fixture, exam_id, 12, 44, -3).await;
+    append_incident(&fixture, exam_id, 12, 45, 2).await;
+    for expected_size in [20, 2] {
+        let before = page["next_before"].as_str().unwrap();
+        assert_eq!(
+            *page["items"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .get("id")
+                .unwrap(),
+            json!(before)
+        );
+        page = get_incident_page(
+            &fixture,
+            &format!("{path}?before={before}&snapshot={snapshot}"),
+        )
+        .await;
+        assert_eq!(page["snapshot"], snapshot);
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), expected_size);
+        all.extend_from_slice(items);
+    }
+    assert!(page["next_before"].is_null());
+    assert_eq!(all, expected);
+
+    let first_again = get_incident_page(&fixture, &format!("{path}?snapshot={snapshot}")).await;
+    assert_eq!(first_again["items"], json!(expected[..20]));
+    let latest = get_incident_page(&fixture, &path).await;
+    assert_ne!(latest["snapshot"], snapshot);
+    assert_eq!(latest["items"][0]["detail"], "43");
+}
+
+#[tokio::test]
+async fn incident_page_cursors_are_validated_within_the_requested_filter() {
+    let fixture = Fixture::new().await;
+    let exam_id = fixture.create().await;
+    let path = format!("/exams/{exam_id}/incidents/page");
+    let (status, _) = fixture
+        .request(
+            Method::POST,
+            &format!("/exams/{exam_id}/participants"),
+            Some(json!({"oj_user_ids": ["12", "13"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fixture.connect(exam_id, 12).await;
+    fixture.connect(exam_id, 13).await;
+    append_incident(&fixture, exam_id, 12, 1, 1).await;
+    append_incident(&fixture, exam_id, 13, 1, 2).await;
+    let page = get_incident_page(&fixture, &format!("{path}?oj_user_id=13")).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["oj_user_id"], "13");
+    assert!(page["next_before"].is_null());
+    let id = page["items"][0]["id"].as_str().unwrap();
+    let snapshot = page["snapshot"].as_str().unwrap();
+    let empty = get_incident_page(&fixture, &format!("{path}?snapshot=0")).await;
+    assert!(empty["items"].as_array().unwrap().is_empty());
+
+    for query in [
+        format!("before={id}"),
+        format!("before={id}&snapshot=0"),
+        format!("oj_user_id=12&before={id}&snapshot={snapshot}"),
+        "before=invalid&snapshot=1".into(),
+        "snapshot=-1".into(),
+        format!("snapshot={}", i64::MAX),
+    ] {
+        assert_eq!(
+            fixture
+                .request(Method::GET, &format!("{path}?{query}"), None)
+                .await,
+            (StatusCode::BAD_REQUEST, json!({"code": "INVALID_INPUT"}))
+        );
+    }
 }
 
 #[tokio::test]
