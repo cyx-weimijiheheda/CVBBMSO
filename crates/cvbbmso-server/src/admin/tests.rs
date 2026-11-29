@@ -619,7 +619,7 @@ async fn incident_page_cursors_are_validated_within_the_requested_filter() {
     let id = page["items"][0]["id"].as_str().unwrap();
     let snapshot = page["snapshot"].as_str().unwrap();
     let empty = get_incident_page(&fixture, &format!("{path}?snapshot=0")).await;
-    assert!(empty["items"].as_array().unwrap().is_empty());
+    assert_eq!(empty["items"], json!([]));
 
     for query in [
         format!("before={id}"),
