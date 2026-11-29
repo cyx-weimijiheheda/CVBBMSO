@@ -583,6 +583,142 @@ async fn student_incidents(
     rows
 }
 
+fn schedule_due_status_retry(
+    manager: &mut Manager,
+    connection: Connection,
+) -> oneshot::Receiver<SessionAck> {
+    let (processed, ack) = oneshot::channel();
+    let permit = manager.writer.budget().try_acquire(64).unwrap();
+    let slot = manager.students.get_mut(&connection.student).unwrap();
+    let timer_id = Uuid::new_v4();
+    slot.waiting_retry = Some((
+        timer_id,
+        WaitingRetry {
+            connection,
+            op: ReliableOp::Status(slot.current.as_ref().unwrap().state),
+            received_at: manager.exam.now(),
+            attempt: 2,
+            permit,
+            processed,
+        },
+    ));
+    manager
+        .retry_timers
+        .insert((Instant::now(), timer_id), connection.student);
+    ack
+}
+
+#[tokio::test]
+async fn clean_close_cancels_a_retry_requeued_by_a_full_writer() {
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    for pump_before_end in [false, true] {
+        let (exam, _clock) = open_test_storage_at(start - Duration::from_secs(1)).await;
+        let student = StudentKey {
+            exam_id: setup_test_exam(&exam, 1, start).await,
+            oj_user_id: 1,
+        };
+        let (hub, mut manager) = Manager::new(Arc::clone(&exam), Duration::from_secs(25));
+        let (connection, _frames, closed, admitted) = connect_test_student(&hub, student).await;
+        let request = manager.requests.try_recv().unwrap();
+        manager.handle_request(request);
+        finish_next_student_write(&mut manager).await;
+        admitted.await.unwrap();
+
+        // Keep the one-slot writer queue full until the disconnect has been selected.
+        let (handle, completions, writer) = DatabaseWriter::new(
+            Arc::clone(&exam),
+            WriterConfig {
+                queue_capacity: 1,
+                ..WriterConfig::default()
+            },
+        );
+        manager.writer = handle;
+        manager.completions = completions;
+        assert!(manager.writer.try_send(WriterRequest::StorageProbe).is_ok());
+
+        let mut retry_ack = schedule_due_status_retry(&mut manager, connection);
+        let state = manager.students[&student].current.as_ref().unwrap().state;
+        let (processed, mut queued_ack) = oneshot::channel();
+        let permit = manager.writer.budget().try_acquire(64).unwrap();
+        manager.handle_reliable(
+            connection,
+            ClientMessage::Status { state },
+            Instant::now(),
+            permit,
+            processed,
+        );
+        manager.fire_due_retries();
+        manager.pump_writer();
+        assert!(manager.writer_backpressured);
+        assert!(manager.students[&student].waiting_retry.is_none());
+
+        let current = manager.students[&student].current.as_ref().unwrap();
+        let end = hub.observe_end(DisconnectReason::Closed, None);
+        current.transport_end.record(&end);
+        if pump_before_end {
+            manager.pump_writer();
+            assert!(!manager.students[&student].closing);
+            assert!(manager.ready_students.is_empty());
+            assert!(matches!(
+                manager.students[&student].pending.front(),
+                Some(PendingOp::Reliable { attempt: 2, .. })
+            ));
+        }
+        manager.handle_request(Request::End { connection, end });
+        assert_eq!(
+            retry_ack.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert_eq!(
+            queued_ack.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        assert!(matches!(
+            manager.students[&student].pending.front(),
+            Some(PendingOp::Disconnect(_))
+        ));
+
+        let writer_task = tokio::spawn(writer.run());
+        let probe = manager.completions.recv().await.unwrap();
+        manager.handle_batch_completion(probe);
+        finish_next_student_write(&mut manager).await;
+        assert!(closed.await.unwrap().is_none());
+        assert!(student_incidents(&exam, student).await.is_empty());
+        writer_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn clean_close_lets_a_retry_already_sent_to_the_writer_finish() {
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    let (exam, _clock) = open_test_storage_at(start - Duration::from_secs(1)).await;
+    let student = StudentKey {
+        exam_id: setup_test_exam(&exam, 1, start).await,
+        oj_user_id: 1,
+    };
+    let (hub, mut manager) = Manager::new(exam, Duration::from_secs(25));
+    let (connection, _frames, closed, admitted) = connect_test_student(&hub, student).await;
+    let request = manager.requests.try_recv().unwrap();
+    manager.handle_request(request);
+    finish_next_student_write(&mut manager).await;
+    admitted.await.unwrap();
+
+    let retry_ack = schedule_due_status_retry(&mut manager, connection);
+    manager.fire_due_retries();
+    manager.pump_writer();
+    let executing = manager.students[&student].executing.unwrap();
+
+    let current = manager.students[&student].current.as_ref().unwrap();
+    let end = hub.observe_end(DisconnectReason::Closed, None);
+    current.transport_end.record(&end);
+    manager.handle_request(Request::End { connection, end });
+    assert_eq!(manager.students[&student].executing, Some(executing));
+    finish_next_student_write(&mut manager).await;
+    assert!(matches!(retry_ack.await.unwrap(), SessionAck::Deadline(_)));
+    finish_next_student_write(&mut manager).await;
+    assert!(closed.await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn replacement_settles_the_earlier_socket_close_and_preserves_queued_events() {
     let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();

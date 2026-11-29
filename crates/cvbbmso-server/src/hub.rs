@@ -632,6 +632,14 @@ impl PendingOp {
         }
     }
 
+    fn is_retry_for(&self, connection_id: Uuid) -> bool {
+        matches!(
+            self,
+            Self::Reliable { connection, attempt, .. }
+                if connection.id == connection_id && *attempt > 1
+        )
+    }
+
     fn affects_state(&self) -> bool {
         matches!(
             self,
@@ -1235,9 +1243,8 @@ impl Manager {
             return;
         }
 
-        // Cancel any BUSY retry waiting for this connection immediately so a closed
-        // connection never performs further database retries.
-        let mut had_retry = false;
+        // A retry may still be waiting for its timer or queued for the writer.
+        let mut had_retry = slot.pending.iter().any(|op| op.is_retry_for(connection.id));
         if let Some((timer_id, waiting)) = slot.waiting_retry.take()
             && waiting.connection.id == connection.id
         {
@@ -1661,18 +1668,15 @@ impl Manager {
         if slot.executing.is_some() {
             return None;
         }
-        if !matches!(slot.pending.front(), Some(PendingOp::Connect { .. })) {
-            if slot.waiting_retry.is_some() {
-                return None;
-            }
-            return slot.pending.pop_front();
-        }
         if let Some(current) = &slot.current
+            && slot.pending.front().is_some_and(|op| {
+                matches!(op, PendingOp::Connect { .. }) || op.is_retry_for(current.connection.id)
+            })
             && let Some(end) = current.observed_transport_end()
         {
             if end.is_clean_close() {
                 if !slot.closing {
-                    // Earlier reliable requests may still be in the mailbox ahead of End.
+                    // End must see queued retries and earlier reliable mailbox requests.
                     return None;
                 }
             } else {
@@ -1684,6 +1688,9 @@ impl Manager {
         let slot = self.students.get_mut(&student)?;
         if slot.is_busy() {
             return None;
+        }
+        if !matches!(slot.pending.front(), Some(PendingOp::Connect { .. })) {
+            return slot.pending.pop_front();
         }
         if let Some(lost) = slot.lost.take() {
             return Some(PendingOp::RecoverLost(lost));
@@ -1848,19 +1855,12 @@ impl Manager {
         if current.connection.id != connection.id {
             return None;
         }
-        let observed_end = current.observed_transport_end();
-        if attempt > 1
-            && let Some(end) = observed_end
-        {
-            if !end.is_clean_close() {
-                let end = end.clone();
-                self.begin_end_observed(connection, end);
-            }
-            return None;
-        }
-        // Reliable ingress already checked receipt against the heartbeat deadline.
-        let accepted_before_clean_close =
-            attempt == 1 && observed_end.is_some_and(ObservedEnd::is_clean_close);
+        // Reliables passed the heartbeat check at ingress, and retries checked
+        // the transport when dequeued. A full writer requeues them for that check.
+        let accepted_before_clean_close = attempt == 1
+            && current
+                .observed_transport_end()
+                .is_some_and(ObservedEnd::is_clean_close);
         if !accepted_before_clean_close
             && !current.backpressure_paused
             && Instant::now() >= current.deadline
