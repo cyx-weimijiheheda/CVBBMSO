@@ -119,7 +119,7 @@ impl ExamService {
         error_code: Option<String>,
     ) -> Result<(), DomainError>;
 
-    /// 记录当前有效连接的丢失、心跳超时或替换事件。
+    /// 将当前连接转为离线，为开考后观察到的未完成连接断开记录失联。
     pub async fn disconnect(
         &self,
         exam_id: uuid::Uuid,
@@ -127,7 +127,7 @@ impl ExamService {
         reason: DisconnectReason,
     ) -> Result<(), DomainError>;
 
-    /// 使用原观察时间记录断开，暂时锁竞争时由调用方重试。
+    /// 以原观察时间判定是否已开考，暂时锁竞争时由调用方用同一时间重试。
     pub async fn disconnect_at(
         &self,
         exam_id: uuid::Uuid,
@@ -180,11 +180,12 @@ impl AdminService {
 `connect` 记录异常的条件：
 
 - `hello.instance_id` 与上次不同，且上次状态为 `recording` 或 `finalizing` 时，写入 `process_restarted`。
-- 旧记录在线且未完成时，写入 `connection_lost`（`detail = "replaced"`）和 `connection_restored`。旧记录离线且未完成时，只写入 `connection_restored`。首次连接直接建立记录。
+- 开考后替换在线且未完成的连接时，写入 `connection_lost`（`detail = "replaced"`）和 `connection_restored`。开考前替换候考连接只更新连接。
+- 从离线状态重连且旧记录未完成时，只有存在开考后观察到且尚未恢复的失联才写入 `connection_restored`。首次连接直接建立记录。
 
 同一连接中的 `status` 只允许执行阶段保持或前进：`ready` 可保持或进入 `recording` / `finalizing`，`recording` 可保持或进入 `finalizing`，`finalizing` 只能保持。`recording → ready`、`finalizing → ready/recording` 返回 `InvalidInput`，事务不修改原状态；server 映射为 `PROTOCOL_ERROR` 并关闭连接。同一执行阶段内仍允许合法的 `recording` 字段变化，包括录屏故障与恢复。`status` 上报 `finished` 不会提交终态；服务端已提交 `finished` 后，后续合法 `status` 均不覆盖终态。这项顺序限制不适用于重连 `hello`；考试进行中丢失本地状态的客户端仍可用 `ready/idle` 重连，由服务端生成新开始命令。
 
-`receive` 持久化可靠事件并推进确认位置。`record_command_result` 校验命令失败码，并拒绝已知事件缺口；成功结束还须确认录像摘要和此前事件已连续落库。回执与考生状态一起提交，服务端在提交成功后发出 `CommandAck`。`disconnect` 在同一事务将当前记录设为离线，并为未完成的考生写入 `connection_lost`。已完成的考生静默转为离线。
+`receive` 持久化可靠事件并推进确认位置。`record_command_result` 校验命令失败码，并拒绝已知事件缺口；成功结束还须确认录像摘要和此前事件已连续落库。回执与考生状态一起提交，服务端在提交成功后发出 `CommandAck`。`disconnect` 在同一事务将当前记录设为离线。只有原观察时间达到 `start_at` 且考生尚未完成考试时，才写入 `connection_lost`。开考前观察到的断开即使在开考后才提交，也只转为离线。管理员在开考前撤销报名时保留已存证据，并将在线考生转为离线。
 
 `due_commands` 根据服务端时钟生成开始/结束命令；实际网络推送由服务端执行。命令由当前在线考生触发；离线考生的命令在 `connect` 时按状态生成。每个命令使用新的唯一 `command_id`。
 
@@ -192,7 +193,7 @@ impl AdminService {
 
 ## 管理操作与输出
 
-`AdminOperation` 与 CLI 命令一一对应；CLI 负责参数解析、CSV 读取和展示，域层负责校验、持久化和审计。CLI 打开数据库时保留在线状态。服务端启动调用 `recover_online` 时，以发现在线遗留记录的 UTC 时间写入 `connection_lost`，`detail` 为 `server_restart`。已完成的在线记录静默转为离线。
+`AdminOperation` 与 CLI 命令一一对应；CLI 负责参数解析、CSV 读取和展示，域层负责校验、持久化和审计。CLI 打开数据库时保留在线状态。服务端启动调用 `recover_online` 时，将遗留在线记录转为离线。如果发现时间已达到 `start_at` 且考生尚未完成考试，写入 `connection_lost`，`detail` 为 `server_restart`。
 
 ```rust
 pub enum AdminOperation {
@@ -336,8 +337,8 @@ pub struct IncidentRecord {
 
 | 来源 | `kind` | 含义 |
 | --- | --- | --- |
-| server | `connection_lost` | 当前连接关闭、心跳超时或被新连接替换；`detail` 说明原因 |
-| server | `connection_restored` | 此前丢失的考生连接重新建立成功 |
+| server | `connection_lost` | 开考后观察到的未完成连接关闭、心跳超时、替换或重启恢复，`detail` 说明原因 |
+| server | `connection_restored` | 尚未恢复的开考后失联得到恢复 |
 | server | `process_restarted` | `instance_id` 变化，表明客户端进程重启 |
 | client | `recording_failed` | 录屏启动、采集、编码、写盘、合并或哈希失败 |
 | client | `recording_recovered` | 录屏恢复；作为独立证据保存 |

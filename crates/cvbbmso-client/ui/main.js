@@ -2,45 +2,41 @@ const { core, event, window: tauriWindow } = window.__TAURI__;
 const exitConfirmation = document.querySelector("#exit-confirmation");
 const confirmExit = document.querySelector("#confirm-exit");
 const exitError = document.querySelector("#exit-error");
-function renderExitConfirmation(view) {
-  const pending = view !== null && view.state.execution !== "finished";
-  confirmExit.disabled = pending;
-  document.querySelector("#exit-description").textContent = ["finalizing", "finished"].includes(view?.state.execution)
-    ? "考试结束后，请等待监考老师指示后再关闭客户端。"
-    : "考试期间考生请勿擅自退出监考程序，如有问题请联系监考老师。";
-  exitError.textContent = view?.state.execution === "finalizing"
-    ? "正在保存录像或等待监考服务确认。"
-    : "当前考试仍在进行，请联系监考老师。";
-  exitError.hidden = !pending;
+let examView = null;
+let exitBusy = false;
+let exitFailure = null;
+
+function renderExitConfirmation() {
+  const execution = examView?.state.execution;
+  const pending = execution === "recording" || execution === "finalizing";
+  if (execution === "finished" && exitFailure === "reporting_pending") exitFailure = null;
+  confirmExit.disabled = exitBusy || pending;
+  exitError.textContent = execution === "finalizing" ? "正在保存录像或等待监考服务确认。"
+    : pending || exitFailure === "reporting_pending" ? "请在监考服务确认收尾后再退出客户端。"
+    : exitFailure ? "无法退出客户端，请重试。" : "";
+  exitError.hidden = exitError.textContent === "";
 }
 
-async function refreshExitConfirmation() {
-  confirmExit.disabled = true;
-  try {
-    renderExitConfirmation(await core.invoke("get_exam_status"));
-  } catch {
-    exitError.textContent = "无法确认数据上报状态，请稍后重试。";
-    exitError.hidden = false;
-  }
-}
-
-await event.listen("confirm-exit", async () => {
+await event.listen("confirm-exit", ({ payload }) => {
   if (!exitConfirmation.open) {
+    exitFailure = null;
     exitConfirmation.showModal();
   }
-  await refreshExitConfirmation();
+  if (payload === "reporting_pending") exitFailure = payload;
+  renderExitConfirmation();
 });
 confirmExit.addEventListener("click", async () => {
-  confirmExit.disabled = true;
+  exitBusy = true;
+  exitFailure = null;
+  renderExitConfirmation();
   try {
     await core.invoke("confirm_exit");
     exitConfirmation.close();
   } catch (error) {
-    await refreshExitConfirmation();
-    if (error !== "reporting_pending") {
-      exitError.textContent = "无法退出客户端，请重试。";
-      exitError.hidden = false;
-    }
+    exitFailure = error === "reporting_pending" ? error : "failed";
+  } finally {
+    exitBusy = false;
+    renderExitConfirmation();
   }
 });
 const preflight = document.querySelector("#vm-preflight");
@@ -218,7 +214,6 @@ const closeExam = document.querySelector("#close-exam");
 const examListRefreshMs = 30_000;
 let exams = [];
 let examListTimer;
-let examView = null;
 let examSelection = null;
 let examBusy = false;
 let examEventsReady = false;
@@ -324,7 +319,7 @@ function renderExamSession() {
     renderExamEntry(button);
   }
   closeExam.disabled = examBusy;
-  if (exitConfirmation.open) renderExitConfirmation(examView);
+  if (exitConfirmation.open) renderExitConfirmation();
   currentExam.hidden = examView === null;
   examAlert.hidden = true;
   const needsSignIn = examView?.state.execution !== "finished"

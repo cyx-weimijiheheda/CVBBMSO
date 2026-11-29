@@ -195,6 +195,27 @@ impl ExamHandle {
             .map_err(|_| ExamError::Closed)
     }
 
+    /// Requests an ordinary shutdown, with eligibility checked by the runtime.
+    ///
+    /// A ready exam may close before its scheduled start or after its scheduled
+    /// end. Once recording or finalization has begun, the final acknowledgement
+    /// must arrive before an ordinary shutdown. When allowed, shutdown releases
+    /// the runtime's resources before returning.
+    ///
+    /// # Errors
+    /// Returns [`ExamError::ReportingPending`] when shutdown is denied. The
+    /// handle stays usable in that case. Returns [`ExamError::Closed`] if the
+    /// runtime has stopped, or [`ExamError::Recording`] / [`ExamError::Storage`]
+    /// if cleanup fails after shutdown is allowed.
+    pub async fn try_shutdown(&self) -> Result<(), ExamError> {
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .send(Request::TryShutdown(reply))
+            .await
+            .map_err(|_| ExamError::Closed)?;
+        result.await.map_err(|_| ExamError::Closed)?
+    }
+
     /// Stops capture and seals the current segment, closes the WebSocket, and
     /// keeps the sealed segments; merging and the final summary belong to a
     /// later `Recorder::finish`.

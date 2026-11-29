@@ -88,7 +88,7 @@ cvbbmso/
 
 - **唯一性**：每场考试的每名 Accoding 考生对应一条考试记录，以 `(exam_id, oj_user_id)` 唯一标识；重连沿用既有记录。
 - **固定时间**：`start_at` / `end_at` 由管理员创建考试时确定。`phase` 由服务端时钟推导：开始前 `scheduled`，进行中 `running`，结束后 `ended`。
-- **连接**：一名考生对同一考试保持一条有效 WSS。新连接替换旧连接；服务端维护当前连接，并对当前连接上报关闭，旧连接的关闭事件按替换结果处理。正常完成考试时连接静默关闭，`connection_lost` 由异常断开、心跳超时或连接替换产生。
+- **连接**：一名考生对同一考试保持一条有效 WSS。新连接替换旧连接；服务端维护当前连接，并对当前连接上报关闭，旧连接的关闭事件按替换结果处理。开考前断开只更新离线状态，正常完成考试时也静默关闭。自 `start_at` 起，尚未完成考试的连接关闭、心跳超时或被替换时记为 `connection_lost`。
 - **命令**：服务端在开始、结束时下发 `start_exam` / `end_exam`；每个命令使用新的唯一 `command_id`。重连或进程重启时，服务端根据 `hello.state` 与 `phase` 生成新命令。客户端按命令语义幂等执行，公共结果为 `completed` / `failed`，服务端以 `CommandAck` 确认结果。
 - **录像**：客户端接到开始命令后录制主显示器，音频关闭；每段元信息包含 `index`、`start_at`、`end_at`、`sha256`；合并结束后上报 `merged_sha256`。录像保留在客户端，服务端保存摘要。录屏故障由客户端上报 incident 并自行重试。
 - **异常**：每条异常以 `occurred_at` 记录发生时间。服务端记录 `connection_lost`、`connection_restored`、`process_restarted`；客户端上报录屏和导航异常作为独立证据记录。CLI 按时间排序关联。
@@ -152,7 +152,10 @@ sequenceDiagram
     participant DB as cvbbmso-domain
     Client->>Server: heartbeat
     Note over Client: 进程异常退出或网络中断
-    Server->>DB: 当前连接关闭或心跳超时：记录 connection_lost
+    Server->>DB: 当前连接关闭或心跳超时，提交离线
+    alt 开考后观察到未完成连接断开
+        Server->>DB: 记录 connection_lost
+    end
     Client->>Server: 重新连接 + hello(instance_id, state)
     Server->>DB: 存在未恢复的 lost：记录 connection_restored
     alt instance_id 与上次不同且上次为 recording/finalizing
@@ -165,7 +168,7 @@ sequenceDiagram
 ```
 
 - `connection_lost`、`connection_restored`、`process_restarted` 是三条独立记录，CLI 按 `occurred_at` 排序展示。
-- 客户端异常退出后保持离线时，CLI 仍能查到 `connection_lost`。
+- 开考后记录的 `connection_lost` 在客户端保持离线时仍可通过 CLI 查询。
 - 录屏文件按考试与考生本地归档；客户端重新启动后恢复已封存分片。考试尚在进行时由 `hello.state` 决定是否生成新的 `start_exam`；录屏故障由客户端自行重试。
 - 考试已结束时下发新的 `end_exam` 用于收尾。
 - 客户端断网跨过 `end_at` 时，按 `sync.server_time` 校正后的 `end_at + 60s` 停止并封存录像；重连后再补报事件并完成收尾。

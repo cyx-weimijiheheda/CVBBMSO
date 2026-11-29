@@ -6,7 +6,9 @@
 
 主窗口顶部在监考连接断开或录像失败时显示独立的高对比警示，滚动页面时保持可见。恢复连接或结束后更新并清除不再适用的连接警示；录像最终失败时保留警示。原始状态文字继续保留。
 
-客户端在 Windows 和 macOS 启动本地控制窗。Windows 使用安装后的程序，macOS 14 或更新版本从 DMG 将 `CVBBMSO.app` 拖到「应用程序」，再从「应用程序」双击并完成系统管理员授权。稳态客户端以当前桌面用户运行。准入通过后，可以从控制窗打开独立的 Accoding 窗口。关闭控制窗或点击「退出客户端」时先显示退出确认，取消或按 Escape 后继续运行；入场后直至服务端确认本场结束回执，禁止主动关闭客户端或退出当前考试。点击「退出当前考试」会说明暂不能退出的原因。收尾期间显示结束和确认进度，收到最终 ACK 后明确显示「考试已结束」及录像结果，再允许离开当前考试。确定退出后清理网络守卫并关闭 Accoding 窗口。`inspect_session` 将 Cookie 是否可用定向通知本地 UI。加载报名列表时由监考服务复验 Accoding 身份。
+客户端在 Windows 和 macOS 启动本地控制窗。Windows 使用安装后的程序，macOS 14 或更新版本从 DMG 将 `CVBBMSO.app` 拖到「应用程序」，再从「应用程序」双击并完成系统管理员授权。稳态客户端以当前桌面用户运行。准入通过后，可以从控制窗打开独立的 Accoding 窗口。`inspect_session` 将 Cookie 是否可用定向通知本地 UI。加载报名列表时由监考服务复验 Accoding 身份。
+
+已入场且尚未开考时，可以退出当前考试回到列表，网络守卫继续运行。关闭控制窗或点击「退出客户端」会打开确认窗，取消或按 Escape 可继续运行。点击确认或使用系统退出时，Rust 按此刻的考试状态裁决。从开考时间起暂缓退出。开始录制后需要等监考服务确认收尾才能退出。若整场始终处于等待开始状态，达到服务端给定的结束时间且没有待收尾的录像，也可以退出。收尾期间控制窗显示上报进度，收到最终 ACK 后显示「考试已结束」和录像结果。退出客户端时会清理守卫并关闭 Accoding 窗口。
 
 部署时可在编译环境中设置 `CVBBMSO_SERVER_ORIGIN`，例如 `https://monitor.example.org`。该值须为 HTTPS Origin，可含端口。显式配置无效地址（含空字符串）会导致启动失败。macOS 打包时必须设置该变量。未设置时，开发构建的控制窗会报告监考地址缺失并阻止准入。远程页面和前端命令均无法设置请求目的地。应用数据根目录通过 Tauri 的 `app_local_data_dir()` 取得。Windows 的 Accoding WebView 用该目录下的 `accoding/` 保存浏览器配置，macOS 使用系统管理的应用 WebKit 数据存储。
 
@@ -16,7 +18,7 @@
 
 运行 `cargo test --release --locked -p cvbbmso-client --bin cvbbmso-client -- --native-smoke` 可在交互式桌面验证预检失败后的重试、两类 WebView 的权限隔离、导航、Release 调试设置、合成 Cookie 更新以及关闭并重新打开 Accoding 窗口后的会话保留。该测试使用模拟 Accoding 登录页和合成会话。将末尾参数换为 `--native-smoke-detected` 可验证检测到虚拟机后的本地阻断与退出。两组冒烟都验证直接调用受限命令不会创建远程 WebView 或外发请求。协议替身绑定回环地址，以临时 TLS 证书和合成凭据验证 HTTPS 接口、WSS 握手及首帧。
 
-将末尾参数换为 `--native-exam-smoke`，可用回环 HTTPS/WSS 服务和合成 Cookie 验证实际考试运行时的入场、重登、断线恢复、导航事件和关闭。测试也会恢复两段由 Recorder 原生编码合成帧生成的 MKV，核对录像摘要、文件 SHA-256 和结束 ACK。测试子进程使用临时证书，准入替身仅编译到测试程序。
+将末尾参数换为 `--native-exam-smoke`，可用回环 HTTPS/WSS 服务和合成 Cookie 验证入场、重登、断线恢复、导航事件和退出。退出用例覆盖开考前离场和关闭客户端、确认窗跨过开考时间、原生退出及收尾确认前后的行为。测试也会恢复两段由 Recorder 原生编码合成帧生成的 MKV，核对录像摘要、文件 SHA-256 和结束 ACK。测试子进程使用临时证书，准入替身仅编译到测试程序。
 
 `--native-recording-smoke` 供获准的隔离桌面验收使用。该用例实际采集主显示器，使用测试窗口生成变化画面，并验证开始命令、分片封存、最终录像及结束 ACK。录像在测试临时目录，监考替身只绑定回环地址。手动触发的双平台桌面冒烟运行无屏幕采集的恢复用例。实际主屏采集在获准环境单独显式执行。
 
@@ -33,8 +35,8 @@
 | `list_exams` | 无 | `ExamSummary[]` | 使用当前 Cookie 调用 `GET /api/exams` |
 | `open_exam` | `{ exam_id: uuid }` | `{ "connected": true }` | 调用 `Exam::connect`，等待初始 `sync` 后返回。已结束时返回 `exam_ended`。网络、出站守卫和权限预检已在启动时完成 |
 | `get_exam_status` | 无 | `ClientView` 或 `null` | 读取当前考试状态快照 |
-| `confirm_exit` | 无 | `()` | 本地控制窗确认退出后，触发现有考试与网络守卫收尾流程 |
-| `close_exam` | 无 | `{ "closed": true }` | 停止当前考试运行时，封存当前录像片段并释放考试 |
+| `confirm_exit` | 无 | `()` | 考试运行时允许退出后，停止会话并清理网络守卫 |
+| `close_exam` | 无 | `{ "closed": true }` | 考试运行时允许离场后，停止会话并返回列表 |
 | `cvbbmso-status` 事件 | 无 | `ClientView` | 考试运行时主动更新状态 |
 
 ```rust
@@ -58,12 +60,12 @@ impl AppState {
     /// 返回最近一次考试状态快照。
     fn get_exam_status(&self) -> Option<ClientView>;
 
-    /// 停止当前考试运行时；当前片段被停止并封存。
+    /// 在考试运行时允许离场后停止会话。
     async fn close_exam(&self) -> Result<(), AppError>;
 }
 ```
 
-`AppState` 和浏览器适配器保留为 crate 私有类型；上表 Tauri command 是客户端 UI 的实际契约，`ClientView` 由 `cvbbmso-exam` 定义。`open_exam` 等待初始 `sync` 后返回 `connected`，失败时直接返回错误；`close_exam` 是切换考试或退出前的收尾入口，负责停止并封存当前片段。本场尚未收到结束 ACK 时返回 `reporting_pending`，保留运行时和上报队列。启动预检和出站守卫错误归入 `AppError::Network`。
+`AppState` 和浏览器适配器是 crate 私有类型。上表 Tauri command 是客户端 UI 的实际契约，`ClientView` 由 `cvbbmso-exam` 定义。`open_exam` 等待初始 `sync` 后返回 `connected`，失败时直接返回错误。`close_exam`、`confirm_exit` 和系统退出共用 `ExamHandle::try_shutdown` 的判定。入场请求在途，或运行时判定本场已经开始且仍需等待收尾时，命令返回 `reporting_pending`，系统退出显示确认窗和原因。拒绝退出时继续运行现有会话、上报队列和守卫。启动预检和出站守卫错误归入 `AppError::Network`。
 
 连接期间 `get_exam_status` 返回 `null`，重复入场或同时打开另一场考试返回 `session_busy`。关闭时停止发送当前会话的状态，等待运行时收尾后释放会话。状态事件定向发送到本地控制窗。控制窗收到事件后读取 Rust 中的当前快照，避免延迟到达的旧事件覆盖新状态。
 

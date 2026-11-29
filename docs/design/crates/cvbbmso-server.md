@@ -119,10 +119,11 @@ cargo run --locked -p cvbbmso-server -- --listen-addr 127.0.0.1:8080 --database-
 
 同一 `(exam_id, oj_user_id)` 同时保留一条有效 WebSocket。服务端维护“当前连接”：
 
-- 新连接到达时等待旧连接已开始的在途事务及待恢复失联记录结算，再提交新连接并替换旧连接，随后关闭旧 socket；旧 socket 之后触发的关闭事件按替换结果处理。
-- 服务端对处于 `finished` 的连接按正常完成处理；其余当前连接的关闭或心跳超时调用 `Disconnect` 提交离线与 `connection_lost`。
+- 派发新连接的入场写入前，Hub 等待旧连接的在途事务结算，并检查旧连接已发布的有效断开观察。旧连接正常关闭时，Hub 等断开请求按信箱顺序出队，排在断开请求之前的报名撤销和仍可提交的旧连接可靠写入按原顺序处理。撤销失败时，Hub 继续提交后续可靠写入，再按原观察时间完成离线。撤销成功时，Hub 关闭旧连接并取消等待入场的连接。正常关闭前已接纳的首次可靠写入，派发时即使超过原心跳截止时间也可继续提交。协议错误或有效心跳超时可立即进入断开流程。失败的断开写入须先恢复，入场请求才可继续。旧连接仍在线时按替换流程处理，旧代次随后到达的关闭请求不影响新连接。
+- 入场事务使用 Hub 接受入场请求时的观察时间。Hub 将 `sync` 交给 WebSocket 写入任务前，用当时的服务端时钟刷新 `server_time`，并按同一时间计算 `phase`。初始命令只在发送阶段仍适用时下发。跨阶段后新到期的命令由调度器补发，Hub 跳过过期候选，并按连接与命令类型去重。
+- 当前连接关闭或心跳超时时，`Disconnect` 提交离线。原观察时间达到 `start_at` 且考生尚未完成考试时，同时写入 `connection_lost`。
 - 收到 `end_exam` 的 `command_result` 后，服务端在组提交事务归档终态并将执行状态置为 `finished`，提交成功后回复 `CommandAck`；该连接随后关闭，属于正常完成。
-- 被替换的旧连接以 `Replaced` 原因记录 `connection_lost`，`detail` 为 `replaced`。
+- 开考后替换在线且未完成的连接时，按 `Replaced` 原因记录 `connection_lost`（`detail` 为 `replaced`），并记录 `connection_restored`。开考前的候考连接可以直接替换。
 - 合法应用层心跳通过轻量路径即时续期并写入内存 `HeartbeatCache`，约每秒由 `DatabaseWriter` 按 `(exam_id, oj_user_id, connection_id, connected)` 条件批量落盘；连接断开或撤销时将最新有效心跳并入对应生命周期事务。
 - WebSocket 读取与可靠业务写入解耦，限制单连接待处理可靠消息数及全局待写队列数量与载荷字节数；触发背压时暂停读取且不误判心跳超时。HTTP/WS 认证阶段对上游 Accoding 请求限制并发并设等待超时。
 
@@ -133,22 +134,22 @@ flowchart TD
     A[当前有效 WebSocket] --> B{连接状态}
     B -->|持续收到心跳| C[更新 last_seen_at]
     C --> B
-    B -->|连接关闭或心跳超时且未 finished| D[ExamService::disconnect]
-    D --> E[记录 connection_lost]
+    B -->|连接关闭或心跳超时| D[提交离线]
+    D --> E[若开考后观察到未完成连接断开，记录 connection_lost]
     E --> F{考生重连?}
-    F -->|是| G[记录 connection_restored]
+    F -->|是| G[若有尚未恢复的失联，记录 connection_restored]
     G --> H{instance_id 变化且上次为 recording/finalizing?}
     H -->|是| I[记录 process_restarted]
     H -->|否| J[视为同一进程重连]
     I --> K[发送 sync 与按状态生成的新命令]
     J --> K
-    F -->|否| L[保持离线，记录可查询]
+    F -->|否| L[保持离线]
 ```
 
-- 客户端异常退出或网络中断时，服务器观测到 WebSocket 关闭或心跳超时，记录 `connection_lost`。客户端退出后保持离线时，CLI 仍能查到该记录。
-- 重连成功时，根据旧记录的在线状态和执行阶段记录失联与恢复。若新 `hello.instance_id` 与上次不同且上次状态为 `recording/finalizing`，再记录 `process_restarted`。三条记录独立保存，CLI 按 `occurred_at`、`incident_id` 排序展示。
-- 服务端启动时恢复遗留在线记录，给未完成的考生记 `connection_lost`，`detail` 为 `server_restart`。
-- SQLite 忙锁时，同一可靠消息由对应考生的有序队列最多尝试写入四轮，轮间等待 50 毫秒（不同考生互不阻塞；只读 `CommandAck` 重放经只读连接池即时确认）。到达当前心跳截止时间或观察到传输关闭后，停止后续重试。心跳到期前耗尽尝试次数时，发送既有的 `INTERNAL_ERROR` 并关闭连接。
+- WebSocket 观察到关闭或心跳超时时，用服务端时钟采样，再向 Hub 的有界队列提交断开请求。断开观察同时保存在该连接的共享记录中。Hub 自行判定关闭时使用判定时间，并在派发断开事务前合并同一连接最早的有效观察。心跳超时须满足当时的有效截止时间。开考前的断开只更新离线，即使请求在开考后才出队或提交。开考后已经记录的失联可在 CLI 查询。
+- 离线考生重连时，只有尚未恢复的开考后失联才会产生 `connection_restored`。新 `hello.instance_id` 与上次不同且上次处于 `recording/finalizing` 时，独立记录 `process_restarted`。CLI 仍按 `occurred_at`、`incident_id` 排序展示。
+- 服务端启动时将遗留在线记录转为离线。如果发现时间已达到 `start_at` 且考生尚未完成考试，记 `connection_lost`，`detail` 为 `server_restart`。
+- SQLite 忙锁时，同一可靠消息由对应考生的有序队列最多尝试写入四轮，轮间等待 50 毫秒（不同考生互不阻塞；只读 `CommandAck` 重放经只读连接池即时确认）。到达当前心跳截止时间或观察到传输关闭后，停止后续重试。断开处理取消已排队的忙锁重试时，丢弃旧连接尚未开始的可靠写入。心跳到期前耗尽尝试次数时，发送既有的 `INTERNAL_ERROR` 并关闭连接。
 - 持续性 SQLite 存储故障（如磁盘满或 I/O 异常）期间，服务端记录告警并暂停新连接准入，待后续写入恢复后自动解除；未确认可靠事件由客户端本地 Journal 保留。
 - 已开始的事务先结算，再处理断开或接纳替代连接。断开写入失败时保留观察时间并重试，成功后该考生才能重新接入。
 - 正常完成考试时连接静默关闭，按正常完成处理。

@@ -36,7 +36,7 @@ use tokio::{
 use uuid::Uuid;
 
 pub(crate) use capture::Capture;
-use session::{Inbound, Liveness};
+use session::{Inbound, Liveness, MessageTiming};
 
 use crate::{
     ClientView, ExamConfig, ExamError, ExamHandle, UiNotice,
@@ -99,6 +99,7 @@ impl Default for Timing {
 #[derive(Debug)]
 pub(crate) enum Request {
     Notice(UiNotice),
+    TryShutdown(oneshot::Sender<Result<(), ExamError>>),
     Shutdown(oneshot::Sender<Result<(), ExamError>>),
 }
 
@@ -141,7 +142,7 @@ where
         timing.liveness,
     );
     let hello = hello(config.device_id, config.instance_id, state);
-    let (link, sync, received_at) =
+    let (link, sync, sync_timing) =
         timeout(timing.liveness.silence, first_sync(&mut inbound, hello))
             .await
             .map_err(|_| ExamError::WebSocket(None))??;
@@ -192,7 +193,6 @@ where
         state,
         last_error_code: None,
         clock: None,
-        end_at: None,
         command: None,
         reconnect_at: None,
         backoff: timing.reconnect_min,
@@ -204,7 +204,7 @@ where
         storage_retry_at: None,
         sent_through: 0,
     };
-    runtime.handle_message(sync, received_at).await;
+    runtime.handle_message(sync, sync_timing).await;
     if state.execution == ExecutionState::Finished {
         // Nothing is left to report; keep no connection to an ended exam.
         runtime.done = true;
@@ -240,7 +240,7 @@ async fn open_journal(
 async fn first_sync(
     inbound: &mut mpsc::Receiver<Inbound>,
     hello: ClientMessage,
-) -> Result<(mpsc::Sender<ClientMessage>, ServerMessage, Instant), ExamError> {
+) -> Result<(mpsc::Sender<ClientMessage>, ServerMessage, MessageTiming), ExamError> {
     let link = match inbound.recv().await {
         Some(Inbound::Opened(_, link)) => link,
         Some(Inbound::Closed(_, error)) => return Err(error.unwrap_or(ExamError::WebSocket(None))),
@@ -251,9 +251,9 @@ async fn first_sync(
     match inbound.recv().await {
         Some(Inbound::Message {
             message: sync @ ServerMessage::Sync { .. },
-            received_at,
+            timing,
             ..
-        }) => Ok((link, sync, received_at)),
+        }) => Ok((link, sync, timing)),
         Some(Inbound::Message {
             message: ServerMessage::Error { code, .. },
             ..
@@ -310,6 +310,12 @@ fn code_error(code: &str) -> ExamError {
 struct Clock {
     server_time: OffsetDateTime,
     at: Instant,
+    start_at: OffsetDateTime,
+    end_at: OffsetDateTime,
+    /// Upper bound on how far server time could have advanced before receipt.
+    start_uncertainty: time::Duration,
+    /// A later sync may adjust the estimate, but cannot reopen the pre-exam window.
+    started_before_sync: bool,
 }
 
 impl Clock {
@@ -359,7 +365,6 @@ struct Runtime<C> {
     state: ClientState,
     last_error_code: Option<String>,
     clock: Option<Clock>,
-    end_at: Option<OffsetDateTime>,
     command: Option<Active>,
     reconnect_at: Option<Instant>,
     backoff: Duration,
@@ -401,8 +406,13 @@ impl<C: Capture> Runtime<C> {
                     Some(Request::Notice(UiNotice::NavigationDenied { target_origin })) => {
                         self.navigation_denied(target_origin).await;
                     }
-                    Some(Request::Shutdown(reply)) => {
-                        let _ = reply.send(self.stop().await);
+                    Some(Request::TryShutdown(reply)) if !self.allow_shutdown().await => {
+                        let _ = reply.send(Err(ExamError::ReportingPending));
+                    }
+                    Some(Request::TryShutdown(reply) | Request::Shutdown(reply)) => {
+                        let result = self.stop().await;
+                        drop(self);
+                        let _ = reply.send(result);
                         return;
                     }
                     None => {
@@ -425,6 +435,27 @@ impl<C: Capture> Runtime<C> {
                 Some(event) = self.recorder.recv() => self.recorder_event(event).await,
                 () = sleep_until_some(deadline) => self.tick().await,
             }
+        }
+    }
+
+    async fn allow_shutdown(&mut self) -> bool {
+        // A reconnect sync or final ACK already queued takes precedence over
+        // the close request. Bound the drain to reports pending at this point.
+        for _ in 0..self.inbound.len() {
+            let Ok(inbound) = self.inbound.try_recv() else {
+                break;
+            };
+            self.handle_inbound(inbound).await;
+        }
+        match self.state.execution {
+            ExecutionState::Finished => true,
+            ExecutionState::Ready => self.clock.is_some_and(|clock| {
+                let now = clock.now();
+                now >= clock.end_at
+                    || (!clock.started_before_sync
+                        && now.saturating_add(clock.start_uncertainty) < clock.start_at)
+            }),
+            _ => false,
         }
     }
 
@@ -498,8 +529,8 @@ impl<C: Capture> Runtime<C> {
         if self.state.execution != ExecutionState::Recording {
             return None;
         }
-        let (clock, end_at) = (self.clock?, self.end_at?);
-        Some(clock.instant_of(end_at.saturating_add(END_GRACE)))
+        let clock = self.clock?;
+        Some(clock.instant_of(clock.end_at.saturating_add(END_GRACE)))
     }
 
     async fn tick(&mut self) {
@@ -583,9 +614,9 @@ impl<C: Capture> Runtime<C> {
             Inbound::Message {
                 generation,
                 message,
-                received_at,
+                timing,
             } if generation == self.generation => {
-                self.handle_message(message, received_at).await;
+                self.handle_message(message, timing).await;
             }
             Inbound::Closed(generation, error) if generation == self.generation => {
                 self.lose_connection(error);
@@ -594,11 +625,12 @@ impl<C: Capture> Runtime<C> {
         }
     }
 
-    async fn handle_message(&mut self, message: ServerMessage, received_at: Instant) {
+    async fn handle_message(&mut self, message: ServerMessage, timing: MessageTiming) {
         match message {
             ServerMessage::Sync {
                 server_time,
                 phase,
+                start_at,
                 end_at,
                 ack_event_through,
                 ..
@@ -606,9 +638,15 @@ impl<C: Capture> Runtime<C> {
                 self.clock = Some(Clock {
                     server_time,
                     // Recorder restoration and journal writes can delay handling.
-                    at: received_at,
+                    at: timing.received_at,
+                    start_at,
+                    end_at,
+                    start_uncertainty: time::Duration::try_from(timing.since_hello)
+                        .unwrap_or(time::Duration::MAX),
+                    started_before_sync: self.clock.is_some_and(|clock| {
+                        clock.started_before_sync || clock.now() >= clock.start_at
+                    }),
                 });
-                self.end_at = Some(end_at);
                 self.connected = true;
                 self.backoff = self.timing.reconnect_min;
                 self.last_error_code = None;
