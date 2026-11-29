@@ -995,6 +995,18 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         "toolbar IPC isolation",
     )
     .await?;
+    #[cfg(windows)]
+    {
+        toolbar.eval(
+            "window.loginBack = null; window.__TAURI__.core.invoke('navigate_accoding', { action: 'back' }).then(result => { window.loginBack = result; });",
+        )?;
+        wait_for_webview(
+            &toolbar,
+            "window.loginBack === 'unchanged'",
+            "login back no-op",
+        )
+        .await?;
+    }
 
     oj.eval("location.assign('/submission/index')")?;
     wait_for_webview(
@@ -1058,6 +1070,43 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         "same-document history entry",
     )
     .await?;
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            evaluate(
+                oj,
+                r"(() => {
+                    window.cancelFixtureBack = event => {
+                        if (event.navigationType === 'traverse') {
+                            event.preventDefault();
+                            window.fixtureBackCancelled = event.defaultPrevented;
+                        }
+                    };
+                    navigation.addEventListener('navigate', window.cancelFixtureBack);
+                    return true;
+                })()",
+            )
+            .await?,
+            true
+        );
+        expect_navigation_feedback(&toolbar, "back", "无法返回上一页，请重试。").await?;
+        assert_eq!(
+            evaluate(
+                oj,
+                "location.search === '?spa=1' && window.fixtureBackCancelled"
+            )
+            .await?,
+            true
+        );
+        assert_eq!(
+            evaluate(
+                oj,
+                "(() => { navigation.removeEventListener('navigate', window.cancelFixtureBack); return true; })()",
+            )
+            .await?,
+            true
+        );
+    }
     click_navigation(&toolbar, "back").await?;
     wait_for_webview(
         oj,
@@ -1076,10 +1125,18 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
 }
 
 async fn click_navigation(toolbar: &Webview, action: &str) -> Result<(), Error> {
+    expect_navigation_feedback(toolbar, action, "").await
+}
+
+async fn expect_navigation_feedback(
+    toolbar: &Webview,
+    action: &str,
+    expected: &str,
+) -> Result<(), Error> {
     let button = format!("document.querySelector('[data-navigation=\"{action}\"]')");
     let ready = format!("{button}?.disabled === false");
     wait_for_webview(toolbar, &ready, "Accoding navigation button").await?;
-    toolbar.eval(format!("{button}.click()"))?;
+    evaluate(toolbar, &format!("({button}.click(), true)")).await?;
     wait_for_webview(toolbar, &ready, "Accoding navigation reply").await?;
     assert_eq!(
         evaluate(
@@ -1087,7 +1144,7 @@ async fn click_navigation(toolbar: &Webview, action: &str) -> Result<(), Error> 
             "document.querySelector('[role=status]').textContent"
         )
         .await?,
-        ""
+        expected
     );
     Ok(())
 }

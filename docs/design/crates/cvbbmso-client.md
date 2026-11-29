@@ -32,7 +32,7 @@
 | `admission_status` | `{ retry: bool }` | `{ status, reason? }` | 读取正式准入状态，或重试可恢复的失败。仅本地控制窗可调用 |
 | `admission-status` 事件 | 无 | `{ status, reason? }` | 定向通知本地控制窗正式准入状态变化 |
 | `authorize_macos_egress` | 无 | `()` | macOS 引导窗口发起一次系统管理员授权。同一进程只允许一个在途请求。取消或失败由 `admission-status` 报告。窗口或状态不符合要求时返回 `authorization_unavailable` |
-| `navigate_accoding` | `{ action: "back" \| "reload" }` | `()` | 准入后仅 Accoding 窗口的本地工具栏可调用。返回本站上一条历史或刷新当前页。首页和登录页上的返回不改变页面 |
+| `navigate_accoding` | `{ action: "back" \| "reload" }` | `"requested"`、`"committed"` 或 `"unchanged"` | 准入后仅 Accoding 窗口的本地工具栏可调用。Windows 返回等待导航提交或确认无需返回，失败时返回提示。macOS 返回和刷新提交后返回 `requested` |
 | `list_exams` | 无 | `ExamSummary[]` | 使用当前 Cookie 调用 `GET /api/exams` |
 | `open_exam` | `{ exam_id: uuid }` | `{ "connected": true }` | 调用 `Exam::connect`，等待初始 `sync` 后返回。已结束时返回 `exam_ended`。网络、出站守卫和权限预检已在启动时完成 |
 | `get_exam_status` | 无 | `ClientView` 或 `null` | 读取当前考试状态快照 |
@@ -96,7 +96,7 @@ Release 桌面冒烟使用替身检查权限顺序、并发重试、macOS 录屏
 
 固定允许的网页 Origin 为 `https://accoding.buaa.edu.cn`。保留正常浏览器中的 Accoding 登录、题目、编辑、输入法、剪贴板与提交功能；主框架导航、弹窗和重定向限定同 Origin。客户端提供精简窗口：地址栏、自由标签页和外部协议入口关闭；Release 模式保持开发者工具与调试快捷键关闭。
 
-Accoding 窗口顶部的本地工具栏提供「返回」和「刷新」。返回使用浏览器当前历史的上一条站内记录，支持页面内路由。上一条记录无法确认或只有登录页时，返回 Accoding 首页（`/index`）。首页和登录页上的返回保持当前页，刷新重新加载当前页。隐藏再打开窗口会保留页面和历史。显式重新登录时，同一窗口重新创建内容 WebView，沿用浏览器的应用数据存储，并从登录页开始新的历史。远程网页无权调用工具栏命令。
+Accoding 窗口顶部的本地工具栏提供「返回」和「刷新」。返回使用浏览器当前历史的上一条站内记录，支持页面内路由。上一条记录无法确认或只有登录页时，返回 Accoding 首页（`/index`）。首页和登录页上的返回保持当前页，刷新重新加载当前页。Windows 站内路由在提交前取消返回时，页面保持原样，工具栏提示失败并可再次点击。隐藏再打开窗口会保留页面和历史。显式重新登录时，同一窗口重新创建内容 WebView，沿用浏览器的应用数据存储，并从登录页开始新的历史。远程网页无权调用工具栏命令。
 
 Windows 基于 WebView2 配置 `AreDevToolsEnabled=false`、`AreBrowserAcceleratorKeysEnabled=false`；macOS 基于 WKWebView 配置 `isInspectable=false`。资源访问限制由 WebView 平台适配与 OJ 的 CSP 协作，URL 校验以解析后的协议、主机和端口为准。剪贴板是保留的浏览器能力。
 

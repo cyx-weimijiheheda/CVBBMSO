@@ -174,12 +174,22 @@ pub(super) enum Navigation {
     Reload,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NavigationOutcome {
+    Requested,
+    #[cfg(windows)]
+    Unchanged,
+    #[cfg(windows)]
+    Committed,
+}
+
 #[tauri::command]
-pub(super) fn navigate_accoding(
+pub(super) async fn navigate_accoding(
     app: AppHandle,
     webview: Webview,
     action: Navigation,
-) -> Result<(), &'static str> {
+) -> Result<NavigationOutcome, &'static str> {
     const ERROR: &str = "无法操作 Accoding 页面。";
     if webview.label() != TOOLBAR || webview.window().label() != OJ_WINDOW {
         return Err(ERROR);
@@ -190,20 +200,24 @@ pub(super) fn navigate_accoding(
     app.state::<admission::Admission>().require_ready()?;
     let browser = app.get_webview(OJ).ok_or(ERROR)?;
     let login = app.state::<Desktop>().login.clone();
-    #[cfg(target_os = "macos")]
-    if matches!(action, Navigation::Back) {
-        return super::platform::go_back(&browser, login).map_err(|_| ERROR);
+    match action {
+        Navigation::Back => {
+            #[cfg(windows)]
+            return platform::go_back(&browser, &login)
+                .await
+                .map_err(|_| "无法返回上一页，请重试。");
+            #[cfg(target_os = "macos")]
+            super::platform::go_back(&browser, login).map_err(|_| ERROR)?;
+        }
+        Navigation::Reload => {
+            let origin =
+                serde_json::to_string(&login.origin().ascii_serialization()).map_err(|_| ERROR)?;
+            browser
+                .eval(format!(
+                    "if (window.location.origin === {origin}) window.location.reload()"
+                ))
+                .map_err(|_| ERROR)?;
+        }
     }
-
-    let origin = login.origin().ascii_serialization();
-    let origin = serde_json::to_string(&origin).map_err(|_| ERROR)?;
-    let login_path = serde_json::to_string(login.path()).map_err(|_| ERROR)?;
-    let action = match action {
-        Navigation::Back => "back",
-        Navigation::Reload => "reload",
-    };
-    let script = include_str!("browser-navigation.js");
-    browser
-        .eval(format!("{script}({origin}, {login_path}, '{action}')"))
-        .map_err(|_| ERROR)
+    Ok(NavigationOutcome::Requested)
 }
