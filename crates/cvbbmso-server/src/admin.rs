@@ -12,9 +12,9 @@ use cvbbmso_domain::{AdminOperation, AdminOutput, DomainError, IncidentRecord};
 use cvbbmso_protocol::admin::{
     CreateExam, CreatedExam, ErrorResponse, Event, EventPage, EventPageQuery, ExamDetail,
     ImportParticipants, ImportStudentEnrollments, ImportedParticipants, Incident, IncidentFilter,
-    RosterEntry, StudentEnrollment, StudentIdentity, StudentStatus,
+    IncidentPage, IncidentPageQuery, RosterEntry, StudentEnrollment, StudentIdentity,
+    StudentStatus,
 };
-use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -332,20 +332,6 @@ async fn incidents(
         },
     )
     .await
-}
-
-#[derive(Deserialize)]
-struct IncidentPageQuery {
-    oj_user_id: Option<i64>,
-    before: Option<Uuid>,
-    snapshot: Option<i64>,
-}
-
-#[derive(Serialize)]
-struct IncidentPage {
-    items: Vec<Incident>,
-    next_before: Option<Uuid>,
-    snapshot: String,
 }
 
 async fn incidents_page(

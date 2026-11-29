@@ -15,7 +15,6 @@ cvbbmso-accoding.workspace = true
 cvbbmso-domain.workspace = true
 cvbbmso-protocol.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
-serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
