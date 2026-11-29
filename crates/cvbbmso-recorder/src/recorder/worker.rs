@@ -16,13 +16,17 @@ use tokio::sync::oneshot;
 
 use crate::{
     RecorderEvent, RecordingError,
-    capture::{self, Frame, SampledFrame},
+    capture::{self, SampledFrame},
     container::{AvcConfig, MkvWriter, Sample},
     encode::Nv12Frame,
     store::{MAX_SEGMENT_BYTES, SegmentStore},
 };
 
 use super::events::Events;
+
+mod input;
+
+use input::VideoInput;
 
 pub(super) struct Job {
     pub(super) store: SegmentStore,
@@ -196,22 +200,18 @@ impl<E: VideoEncoder> Recording<'_, E> {
 
         let frame = &sample.frame;
         if self.input.is_none() {
-            self.input = Some(VideoInput::new(frame)?);
+            let dimensions = self
+                .layout
+                .as_ref()
+                .map(|&(width, height, _)| (width, height));
+            self.input = Some(VideoInput::new(frame, dimensions)?);
         }
         let Some(input) = self.input.as_mut() else {
             return Err(encode_error("missing encoder input"));
         };
-        let (width, height) = input.dimensions;
-        if self
-            .layout
-            .as_ref()
-            .is_some_and(|layout| (layout.0, layout.1) != input.dimensions)
-        {
-            return Err(encode_error(
-                "display dimensions disagree with the sealed recording",
-            ));
-        }
+        input.convert(frame)?;
         if self.segment.is_none() {
+            let (width, height) = input.dimensions;
             let mut encoder = E::open(width, height, self.policy.fps)?;
             encoder.force_keyframe()?;
             self.segment = Some(Segment {
@@ -227,7 +227,6 @@ impl<E: VideoEncoder> Recording<'_, E> {
         let Some(segment) = &mut self.segment else {
             return Err(encode_error("missing active segment"));
         };
-        input.convert(frame)?;
         let relative = sample.elapsed.saturating_sub(segment.origin);
         let samples = segment.encoder.encode(&input.nv12, relative)?;
         segment.push(samples, &mut self.layout)?;
@@ -294,75 +293,19 @@ impl<E: VideoEncoder> Segment<E> {
             if self.buffered > MAX_SEGMENT_BYTES {
                 return Err(encode_error("encoded segment exceeds the buffering limit"));
             }
+            if let Some((_, _, config)) = layout
+                && !config
+                    .matches_sample(&sample.data)
+                    .map_err(container_error)?
+            {
+                return Err(encode_error(
+                    "AVC configuration changed within the recording",
+                ));
+            }
             writer.push(sample).map_err(container_error)?;
         }
         Ok(())
     }
-}
-
-struct VideoInput {
-    source: (u32, u32),
-    dimensions: (u32, u32),
-    padded: Vec<u8>,
-    nv12: Nv12Frame,
-}
-
-impl VideoInput {
-    fn new(frame: &Frame) -> Result<Self, RecordingError> {
-        let width = frame
-            .width
-            .checked_next_multiple_of(2)
-            .ok_or_else(|| encode_error("display is too wide"))?;
-        let height = frame
-            .height
-            .checked_next_multiple_of(2)
-            .ok_or_else(|| encode_error("display is too tall"))?;
-        let nv12 = Nv12Frame::new(width, height)?;
-        let mut padded = Vec::new();
-        if (width, height) != (frame.width, frame.height) {
-            let size = bgra_bytes(width, height)?;
-            padded.try_reserve_exact(size).map_err(io::Error::other)?;
-            padded.resize(size, 0);
-        }
-        Ok(Self {
-            source: (frame.width, frame.height),
-            dimensions: (width, height),
-            padded,
-            nv12,
-        })
-    }
-
-    fn convert(&mut self, frame: &Frame) -> Result<(), RecordingError> {
-        if (frame.width, frame.height) != self.source {
-            return Err(RecordingError::Platform(Some(io::Error::other(
-                "primary display dimensions changed during capture",
-            ))));
-        }
-        if self.padded.is_empty() {
-            return self.nv12.convert_bgra(&frame.pixels);
-        }
-        if frame.pixels.len() != bgra_bytes(frame.width, frame.height)? {
-            return Err(encode_error("invalid BGRA buffer size"));
-        }
-        let source_row = bgra_bytes(frame.width, 1)?;
-        let target_row = bgra_bytes(self.dimensions.0, 1)?;
-        for (source, target) in frame
-            .pixels
-            .chunks_exact(source_row)
-            .zip(self.padded.chunks_exact_mut(target_row))
-        {
-            target[..source_row].copy_from_slice(source);
-        }
-        self.nv12.convert_bgra(&self.padded)
-    }
-}
-
-fn bgra_bytes(width: u32, height: u32) -> Result<usize, RecordingError> {
-    u64::from(width)
-        .checked_mul(u64::from(height))
-        .and_then(|pixels| pixels.checked_mul(4))
-        .and_then(|bytes| usize::try_from(bytes).ok())
-        .ok_or_else(|| encode_error("BGRA frame size overflows"))
 }
 
 fn encode_error(message: &'static str) -> RecordingError {

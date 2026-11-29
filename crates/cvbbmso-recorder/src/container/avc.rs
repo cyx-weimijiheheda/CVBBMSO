@@ -19,6 +19,17 @@ pub(crate) struct AvcConfig {
 }
 
 impl AvcConfig {
+    /// Verifies that any in-band parameter sets still describe this track.
+    pub(crate) fn matches_sample(&self, data: &[u8]) -> Result<bool, ContainerError> {
+        Ok(length_prefixed_nals(data)?
+            .iter()
+            .all(|unit| match nal_type(unit) {
+                7 => *unit == self.sequence.as_slice(),
+                8 => *unit == self.picture.as_slice(),
+                _ => true,
+            }))
+    }
+
     /// Describes the recorder's centered 4:2:0 chroma in the SPS itself.
     ///
     /// # Errors
@@ -281,6 +292,17 @@ mod tests {
     fn record_round_trips() {
         let parsed = AvcConfig::parse(&config().record().expect("record")).expect("parsed");
         assert_eq!(parsed, config());
+    }
+
+    #[test]
+    fn rejects_parameter_set_changes_in_samples() {
+        let config = config();
+        let idr: &[u8] = &[0x65, 0x88, 0x84];
+        let matching = length_prefixed(&[&SEQUENCE, &PICTURE, idr]).expect("sample");
+        assert!(config.matches_sample(&matching).expect("valid sample"));
+        let changed_picture: &[u8] = &[0x68, 0xCF, 0x38, 0x80];
+        let changed = length_prefixed(&[&SEQUENCE, changed_picture, idr]).expect("sample");
+        assert!(!config.matches_sample(&changed).expect("valid sample"));
     }
 
     #[test]
