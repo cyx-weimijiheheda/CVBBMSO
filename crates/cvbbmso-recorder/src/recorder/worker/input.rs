@@ -128,13 +128,15 @@ fn scale_edge(edge: usize, source: usize, target: usize) -> usize {
 fn scale_row(source: &[u8], stride: usize, target: &mut [u8], width: usize) {
     let rows = source.len() / stride;
     let source_width = stride / BGRA_CHANNELS;
-    for (x, pixel) in target.chunks_exact_mut(BGRA_CHANNELS).enumerate() {
+    let (pixels, _) = target.as_chunks_mut::<BGRA_CHANNELS>();
+    for (x, pixel) in pixels.iter_mut().enumerate() {
         let first = scale_edge(x, source_width, width);
         let next = scale_edge(x + 1, source_width, width);
         let mut sums = [0_u64; 3];
         for row in source.chunks_exact(stride) {
             let columns = &row[first * BGRA_CHANNELS..next * BGRA_CHANNELS];
-            for sample in columns.chunks_exact(BGRA_CHANNELS) {
+            let (samples, _) = columns.as_chunks::<BGRA_CHANNELS>();
+            for sample in samples {
                 for (sum, channel) in sums.iter_mut().zip(sample) {
                     *sum += u64::from(*channel);
                 }
@@ -221,11 +223,8 @@ mod tests {
         };
         let mut smaller = VideoInput::new(&frame, Some((2, 2))).expect("smaller track");
         smaller.convert(&frame).expect("scale BGRA");
-        let levels: Vec<_> = smaller
-            .canvas
-            .chunks_exact(4)
-            .map(|pixel| pixel[0])
-            .collect();
+        let (pixels, _) = smaller.canvas.as_chunks::<BGRA_CHANNELS>();
+        let levels: Vec<_> = pixels.iter().map(|pixel| pixel[0]).collect();
         assert_eq!(levels, [128, 64, 192, 255]);
 
         let frame = Frame {
