@@ -89,6 +89,7 @@ pub(crate) enum SessionAck {
     Paused,
 }
 
+#[derive(Clone)]
 pub(crate) struct ObservedEnd {
     observation: EndObservation,
     error: Option<SocketError>,
@@ -118,11 +119,11 @@ impl EndObservation {
 
 /// The socket publishes its observation before waiting for the Hub mailbox.
 #[derive(Clone, Default)]
-pub(crate) struct TransportEnd(Arc<OnceLock<EndObservation>>);
+pub(crate) struct TransportEnd(Arc<OnceLock<ObservedEnd>>);
 
 impl TransportEnd {
     pub(crate) fn record(&self, end: &ObservedEnd) {
-        let _ = self.0.set(end.observation);
+        let _ = self.0.set(end.clone());
     }
 }
 
@@ -438,6 +439,13 @@ impl Current {
         (!self.backpressure_paused).then_some(self.deadline)
     }
 
+    fn observed_transport_end(&self) -> Option<&ObservedEnd> {
+        self.transport_end
+            .0
+            .get()
+            .filter(|end| end.observation.is_valid(self.heartbeat_deadline()))
+    }
+
     fn pending_transport_end(&self) -> PendingTransportEnd {
         PendingTransportEnd {
             transport_end: self.transport_end.clone(),
@@ -551,7 +559,7 @@ impl LostConnection {
 
     fn disconnect_write(&mut self) -> BatchWrite {
         if let Some(pending) = &self.transport_end
-            && let Some(observation) = pending.transport_end.0.get().copied()
+            && let Some(observation) = pending.transport_end.0.get().map(|end| end.observation)
             && observation.is_valid(pending.heartbeat_deadline)
         {
             self.merge_observation(observation);
@@ -1016,9 +1024,6 @@ impl Manager {
         }
         let student = connection.student;
         let slot = self.students.entry(student).or_default();
-        if let Some(lost) = slot.lost.take() {
-            slot.pending.push_back(PendingOp::RecoverLost(lost));
-        }
         slot.pending.push_back(PendingOp::Connect {
             connection,
             hello,
@@ -1585,15 +1590,15 @@ impl Manager {
         }
 
         while let Some(student) = self.ready_students.pop_front() {
+            // A newly observed disconnect can mark this student ready during selection.
+            let next = self.take_ready_op(student);
             self.ready_set.remove(&student);
-            let Some(slot) = self.students.get_mut(&student) else {
-                continue;
-            };
-            if slot.is_busy() {
-                continue;
-            }
-            let Some(next) = slot.pending.pop_front() else {
-                if slot.is_idle() {
+            let Some(next) = next else {
+                if self
+                    .students
+                    .get(&student)
+                    .is_some_and(StudentSlot::is_idle)
+                {
                     self.students.remove(&student);
                 }
                 continue;
@@ -1643,6 +1648,50 @@ impl Manager {
                 }
             }
         }
+    }
+
+    fn take_ready_op(&mut self, student: StudentKey) -> Option<PendingOp> {
+        let slot = self.students.get_mut(&student)?;
+        if slot.executing.is_some() {
+            return None;
+        }
+        if !matches!(slot.pending.front(), Some(PendingOp::Connect { .. })) {
+            if slot.waiting_retry.is_some() {
+                return None;
+            }
+            return slot.pending.pop_front();
+        }
+        if let Some(current) = &slot.current
+            && let Some(end) = current.observed_transport_end().cloned()
+        {
+            // The socket may publish its end before its mailbox request reaches the Hub.
+            let connection = current.connection;
+            self.begin_end_observed(connection, end);
+        }
+        let slot = self.students.get_mut(&student)?;
+        if slot.is_busy() {
+            return None;
+        }
+        if let Some(lost) = slot.lost.take() {
+            return Some(PendingOp::RecoverLost(lost));
+        }
+        if let Some(current) = &slot.current
+            && let Some(disconnect) = slot.pending.iter().position(|op| {
+                matches!(op, PendingOp::Disconnect(lost) if lost.connection.id == current.connection.id)
+            })
+        {
+            // Keep old-generation writes ahead of the disconnect, without moving them
+            // ahead of an admin removal. The waiting admissions keep their own order.
+            let next = slot
+                .pending
+                .iter()
+                .take(disconnect)
+                .take_while(|op| !matches!(op, PendingOp::AdminRemove { .. }))
+                .position(|op| matches!(op, PendingOp::Reliable { connection, .. } if connection.id == current.connection.id))
+                .unwrap_or(disconnect);
+            return slot.pending.remove(next);
+        }
+        slot.pending.pop_front()
     }
 
     fn prepare_dispatch(
@@ -1784,6 +1833,12 @@ impl Manager {
         let slot = self.students.get_mut(&student)?;
         let current = slot.current.as_mut()?;
         if current.connection.id != connection.id {
+            return None;
+        }
+        if attempt > 1
+            && let Some(end) = current.observed_transport_end().cloned()
+        {
+            self.begin_end_observed(connection, end);
             return None;
         }
         if !current.backpressure_paused && Instant::now() >= current.deadline {
@@ -2399,6 +2454,10 @@ impl Manager {
             return;
         };
         if error.is_storage_busy() && !slot.closing && !self.shutting_down {
+            if let Some(end) = current.observed_transport_end().cloned() {
+                self.begin_end_observed(connection, end);
+                return;
+            }
             let now = Instant::now();
             if !current.backpressure_paused && now >= current.deadline {
                 self.begin_end(connection, DisconnectReason::HeartbeatTimeout, None);
@@ -2491,6 +2550,11 @@ impl Manager {
                 slot.pending.retain(|op| {
                     matches!(op, PendingOp::Disconnect(_) | PendingOp::RecoverLost(_))
                 });
+                if slot.closing && slot.current.is_some() {
+                    // The queued disconnect will take ownership of the current socket.
+                    self.mark_ready(student);
+                    continue;
+                }
                 if let Some(current) = slot.current.take() {
                     let last_seen_at = self.heartbeats.take_student(student, current.connection.id);
                     let lost = LostConnection {
@@ -2625,6 +2689,7 @@ impl Connection {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SocketError {
     code: &'static str,
     message: &'static str,

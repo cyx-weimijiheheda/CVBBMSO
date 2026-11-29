@@ -548,6 +548,192 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
     assert!(matches!(recorded, AdminOutput::Incidents(rows) if rows.is_empty()));
 }
 
+async fn finish_next_student_write(manager: &mut Manager) {
+    manager.pump_writer();
+    assert_eq!(manager.in_flight_ops.len(), 1, "expected one student write");
+    let completion = manager.completions.recv().await.unwrap();
+    manager.handle_batch_completion(completion);
+}
+
+async fn student_incidents(
+    exam: &ExamService,
+    student: StudentKey,
+) -> Vec<cvbbmso_domain::IncidentRecord> {
+    let incidents = exam
+        .admin()
+        .execute(
+            "staff".into(),
+            AdminOperation::IncidentsList {
+                exam_id: student.exam_id,
+                oj_user_id: Some(student.oj_user_id),
+                kind: None,
+                since: None,
+                until: None,
+            },
+        )
+        .await
+        .unwrap();
+    let AdminOutput::Incidents(rows) = incidents else {
+        panic!("expected incidents");
+    };
+    rows
+}
+
+#[tokio::test]
+async fn replacement_settles_the_earlier_socket_close_and_preserves_queued_events() {
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    let before_start = start - Duration::from_secs(1);
+    for end_already_consumed in [false, true] {
+        let (exam, clock) = open_test_storage_at(before_start).await;
+        let student = StudentKey {
+            exam_id: setup_test_exam(&exam, 1, start).await,
+            oj_user_id: 1,
+        };
+        let (hub, mut manager) = Manager::new(Arc::clone(&exam), Duration::from_secs(25));
+        let (previous, _frames, closed, admitted) = connect_test_student(&hub, student).await;
+        let request = manager.requests.try_recv().unwrap();
+        manager.handle_request(request);
+        finish_next_student_write(&mut manager).await;
+        admitted.await.unwrap();
+
+        let (replacement, mut frames, _close, mut admitted) =
+            connect_test_student(&hub, student).await;
+        let permit = hub.budget().try_acquire(64).unwrap();
+        let processed = hub
+            .enqueue_reliable(
+                previous,
+                ClientMessage::Event {
+                    seq: 1,
+                    event: ExamEvent::Incident(ClientIncident {
+                        code: IncidentCode::NavigationDenied,
+                        occurred_at: before_start,
+                        detail: None,
+                    }),
+                },
+                Instant::now(),
+                permit,
+            )
+            .await
+            .unwrap();
+        let transport_end = &manager.students[&student]
+            .current
+            .as_ref()
+            .unwrap()
+            .transport_end;
+        let end = hub.observe_end(DisconnectReason::Closed, None);
+        transport_end.record(&end);
+        hub.end_observed(previous, end).await;
+
+        clock.store(start.unix_timestamp(), Ordering::Relaxed);
+        let requests = if end_already_consumed { 3 } else { 2 };
+        for _ in 0..requests {
+            let request = manager.requests.try_recv().unwrap();
+            manager.handle_request(request);
+        }
+        // The old event and disconnect both commit before the replacement.
+        for _ in 0..3 {
+            finish_next_student_write(&mut manager).await;
+        }
+        assert!(processed.await.is_ok());
+        assert!(closed.await.unwrap().is_none());
+        admitted.try_recv().expect("replacement should be admitted");
+        assert!(matches!(
+            frames.try_recv().unwrap(),
+            ServerMessage::Sync {
+                phase: ExamPhase::Running,
+                ack_event_through: 1,
+                ..
+            },
+        ));
+
+        if !end_already_consumed {
+            let late_end = manager.requests.try_recv().unwrap();
+            manager.handle_request(late_end);
+        }
+        manager.pump_writer();
+        assert!(manager.in_flight_ops.is_empty());
+        assert_eq!(
+            manager.students[&student]
+                .current
+                .as_ref()
+                .unwrap()
+                .connection
+                .id,
+            replacement.id,
+        );
+        let rows = student_incidents(&exam, student).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].source,
+            cvbbmso_protocol::admin::IncidentSource::Client
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_replacement_cannot_bypass_lost_recovery_after_failed_admin_removal() {
+    let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
+    let (exam, clock) = open_test_storage_at(start - Duration::from_secs(1)).await;
+    let student = StudentKey {
+        exam_id: setup_test_exam(&exam, 1, start).await,
+        oj_user_id: 1,
+    };
+    let (hub, mut manager) = Manager::new(Arc::clone(&exam), Duration::from_secs(25));
+    let (previous, _frames, closed, admitted) = connect_test_student(&hub, student).await;
+    let request = manager.requests.try_recv().unwrap();
+    manager.handle_request(request);
+    finish_next_student_write(&mut manager).await;
+    admitted.await.unwrap();
+
+    manager.begin_end(previous, DisconnectReason::Closed, None);
+    let queued = manager
+        .students
+        .get_mut(&student)
+        .unwrap()
+        .pending
+        .pop_front()
+        .unwrap();
+    let (_, _, disconnect) = manager.prepare_dispatch(student, queued).unwrap();
+    clock.store(start.unix_timestamp(), Ordering::Relaxed);
+    let (reply, mut removal) = oneshot::channel();
+    manager.handle_request(Request::Admin {
+        actor: "staff".into(),
+        op: AdminOperation::ParticipantsRemove {
+            exam_id: student.exam_id,
+            oj_user_id: student.oj_user_id,
+        },
+        reply,
+    });
+    let (replacement, _frames, _close, mut admitted) = connect_test_student(&hub, student).await;
+    let request = manager.requests.try_recv().unwrap();
+    manager.handle_request(request);
+
+    // Fail the first disconnect while both the removal and the replacement are already queued.
+    let failure = Arc::new(DomainError::from(sea_orm::DbErr::ConnectionAcquire(
+        sea_orm::ConnAcquireErr::Timeout,
+    )));
+    manager.complete_student_op(student, disconnect.kind, None, Some(&failure));
+    assert!(closed.await.unwrap().is_none());
+
+    finish_next_student_write(&mut manager).await;
+    assert!(matches!(removal.try_recv(), Ok(Err(DomainError::Conflict))));
+    for _ in 0..2 {
+        finish_next_student_write(&mut manager).await;
+    }
+    admitted.try_recv().expect("replacement should be admitted");
+    assert_eq!(
+        manager.students[&student]
+            .current
+            .as_ref()
+            .unwrap()
+            .connection
+            .id,
+        replacement.id,
+    );
+    let rows = student_incidents(&exam, student).await;
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
 #[tokio::test]
 async fn socket_end_keeps_the_observation_time_while_the_hub_mailbox_is_full() {
     let start = OffsetDateTime::from_unix_timestamp(2_000_000_000).unwrap();
