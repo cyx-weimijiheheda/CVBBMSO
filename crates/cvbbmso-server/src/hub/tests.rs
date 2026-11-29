@@ -483,9 +483,18 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
             processed,
         },
     ));
+    let state = current.state;
     manager.retry_timers.insert((deadline, timer_id), student);
 
-    assert!(hub.requests.try_send(Request::ScheduleTick).is_ok());
+    let mut queued = hub
+        .enqueue_reliable(
+            connection,
+            ClientMessage::Status { state },
+            Instant::now(),
+            hub.budget().try_acquire(64).unwrap(),
+        )
+        .await
+        .unwrap();
     let mut reader = stream::iter([Ok(Message::Close(None))]);
     let read = read_frames(&mut reader, &hub, connection, deadline);
     let write = async { assert!(closed.await.unwrap().is_none()) };
@@ -502,30 +511,31 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
     clock.store(start.unix_timestamp(), Ordering::Relaxed);
     manager.fire_due_retries();
     manager.pump_writer();
-    assert!(
-        manager.in_flight_ops.is_empty(),
-        "wait for the socket's End"
-    );
+    assert!(manager.in_flight_ops.is_empty());
     assert!(!manager.students[&student].closing);
-    assert!(manager.students[&student].waiting_retry.is_none());
+    assert!(manager.students[&student].waiting_retry.is_some());
+    assert!(manager.retry_timers.is_empty());
 
+    let earlier_request = manager.requests.try_recv().unwrap();
+    manager.handle_request(earlier_request);
+    manager.pump_writer();
+    assert!(manager.in_flight_ops.is_empty());
     assert!(matches!(
-        manager.requests.try_recv(),
-        Ok(Request::ScheduleTick)
+        manager.students[&student].pending.front(),
+        Some(PendingOp::Reliable { .. })
     ));
     let request = tokio::select! {
         request = manager.requests.recv() => request.unwrap(),
         () = &mut session => panic!("the socket should wait for the Hub to close it"),
     };
     manager.handle_request(request);
+    assert_eq!(queued.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    assert!(matches!(
+        manager.students[&student].pending.front(),
+        Some(PendingOp::Disconnect(_))
+    ));
     finish_next_student_write(&mut manager).await;
     session.await;
-    assert!(
-        manager
-            .students
-            .get(&student)
-            .is_none_or(|slot| slot.current.is_none())
-    );
     let admin = exam.admin();
     let stored = admin
         .execute(
@@ -604,18 +614,22 @@ async fn replacement_settles_the_earlier_socket_close_and_preserves_queued_event
                         detail: None,
                     }),
                 },
-                Instant::now(),
+                Instant::now() - Duration::from_secs(1),
                 permit,
             )
             .await
             .unwrap();
-        let transport_end = &manager.students[&student]
-            .current
-            .as_ref()
+        let current = manager
+            .students
+            .get_mut(&student)
             .unwrap()
-            .transport_end;
+            .current
+            .as_mut()
+            .unwrap();
         let end = hub.observe_end(DisconnectReason::Closed, None);
-        transport_end.record(&end);
+        current.transport_end.record(&end);
+        // The reliable frame arrived before the deadline that has now expired.
+        current.deadline = Instant::now();
         hub.end_observed(previous, end.clone()).await;
 
         clock.store(start.unix_timestamp(), Ordering::Relaxed);

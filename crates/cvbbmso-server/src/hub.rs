@@ -1673,9 +1673,6 @@ impl Manager {
             if end.is_clean_close() {
                 if !slot.closing {
                     // Earlier reliable requests may still be in the mailbox ahead of End.
-                    if let Some((timer_id, _)) = slot.waiting_retry.take() {
-                        self.retry_timers.retain(|(_, id), _| *id != timer_id);
-                    }
                     return None;
                 }
             } else {
@@ -1851,8 +1848,9 @@ impl Manager {
         if current.connection.id != connection.id {
             return None;
         }
+        let observed_end = current.observed_transport_end();
         if attempt > 1
-            && let Some(end) = current.observed_transport_end()
+            && let Some(end) = observed_end
         {
             if !end.is_clean_close() {
                 let end = end.clone();
@@ -1860,7 +1858,13 @@ impl Manager {
             }
             return None;
         }
-        if !current.backpressure_paused && Instant::now() >= current.deadline {
+        // Reliable ingress already checked receipt against the heartbeat deadline.
+        let accepted_before_clean_close =
+            attempt == 1 && observed_end.is_some_and(ObservedEnd::is_clean_close);
+        if !accepted_before_clean_close
+            && !current.backpressure_paused
+            && Instant::now() >= current.deadline
+        {
             self.begin_end(connection, DisconnectReason::HeartbeatTimeout, None);
             return None;
         }
@@ -1889,25 +1893,7 @@ impl Manager {
                     && let Some(prev) = &command.result
                 {
                     if prev == &(*status, error_code.clone()) {
-                        let exam = Arc::clone(&self.exam);
-                        let reply_tx = self.read_checks_tx.clone();
-                        let cmd_id = *command_id;
-                        tokio::spawn(async move {
-                            let check = exam
-                                .check_connected_generation(
-                                    connection.student.exam_id,
-                                    connection.student.oj_user_id,
-                                    Some(connection.id),
-                                )
-                                .await;
-                            let _ = reply_tx.send(ReadCheckCompletion {
-                                connection,
-                                command_id: cmd_id,
-                                result: check,
-                                permit,
-                                processed,
-                            });
-                        });
+                        self.spawn_read_check(connection, *command_id, permit, processed);
                         return None;
                     }
                     self.begin_end(
@@ -2540,11 +2526,14 @@ impl Manager {
                 continue;
             }
             if let Some(end) = current.observed_transport_end() {
-                if !end.is_clean_close() {
+                if end.is_clean_close() {
+                    // End still needs the retry marker to discard unstarted writes.
+                    slot.waiting_retry = Some((waiting_id, waiting));
+                } else {
                     let end = end.clone();
                     self.begin_end_observed(waiting.connection, end);
+                    self.mark_ready(student);
                 }
-                self.mark_ready(student);
                 continue;
             }
             if !current.backpressure_paused && now >= current.deadline {
