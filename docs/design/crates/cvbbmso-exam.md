@@ -159,7 +159,7 @@ stateDiagram-v2
 
 - **正常完成**：收到 `end_exam` 后停止采集并执行 `finish`，等待期间继续接收分片事件。成功返回后排空已送达的事件，确认日志已记录从 1 到 `segment_count` 的连续分片，含收尾时封存的尾段，再将录像摘要作为 `recording_finalized` 入队。摘要仅含 `segment_count` 和 `merged_sha256`。运行时按序保存并发送尚未发出的可靠事件，再发送 `command_result(completed)`。收尾结论确定后停止接收新的导航异常。收到当前结束命令的 `CommandAck` 后才清理本场事件，进入 `finished` 并关闭 WebSocket。
 - **finalize 失败**：`finish` 进行有限重试。仍失败时将 `recording_failed` 入队，先补齐可靠事件，再发送 `command_result(failed, RECORDING_FINISH_FAILED)`。收到对应的 `CommandAck` 后以 `finished/failed` 关闭。没有可收尾分片（`NoSegments`）或分片事件与摘要计数不一致时也按失败处理。
-- **普通关闭**：`ExamHandle::try_shutdown` 由 Exam 运行时在处理请求时判定。运行时用 `sync.server_time` 和本地单调时钟推算服务端时间，断线期间继续计时。处于 `ready` 时，只有推算时间加上本次 `hello` 至 `sync` 的完整往返耗时仍早于 `start_at`，才允许考前关闭。这个保守上界覆盖 `sync` 的传输延迟。从可能到达开考点起，即使尚未收到开始指令也拒绝关闭。若一直处于 `ready`，须等未加往返耗时的推算时间达到 `end_at` 才能关闭。进入 `recording` 或 `finalizing` 后，必须等当前结束指令的 ACK。被拒绝时返回 `ReportingPending`，保留 WebSocket、录制和事件队列。重新同步可以校准时间，已经到达的开考点不会因校时回到考前。
+- **普通关闭**：`ExamHandle::try_shutdown` 由 Exam 运行时判定。运行时处理这次请求时，先应用已排队的当前连接消息，再检查能否关闭。运行时用 `sync.server_time` 和本地单调时钟推算服务端时间，断线期间继续计时。处于 `ready` 时，只有推算时间加上本次 `hello` 至 `sync` 的完整往返耗时仍早于 `start_at`，才允许考前关闭。这个保守上界覆盖 `sync` 的传输延迟。从可能到达开考点起，即使尚未收到开始指令也拒绝关闭。若一直处于 `ready`，须等未加往返耗时的推算时间达到 `end_at` 才能关闭。进入 `recording` 或 `finalizing` 后，必须等当前结束指令的 ACK。被拒绝时返回 `ReportingPending`，保留 WebSocket、录制和事件队列。重新同步可以校准时间，已经到达的开考点不会因校时回到考前。
 - **强制关闭**：守卫失效等必须清理的情况使用 `ExamHandle::shutdown`。关闭 WebSocket，并调用 `Recorder::stop` 停止采集、封存当前片段。下次 `Recorder::open` 可恢复已封存分片，合并和摘要由后续 `finish` 完成。
 - **断网跨过结束时间**：客户端使用 `sync.server_time` 计算服务端时钟偏移；到达 `end_at + 60s` 后调用 `Recorder::stop` 封存当前片段，进入 `finalizing/finalizing`，等待 `end_exam`。重连后按服务端下发的 `end_exam` 执行 `finish` 并完成收尾。
 - **Cookie 过期**：运行时继续录屏，保持本地事件队列；通过 `ClientView` 通知 UI 重新登录，并按退避策略重试连接。认证失效期间录像继续。

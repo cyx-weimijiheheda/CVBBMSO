@@ -36,7 +36,10 @@ use tokio_tungstenite::{
 use url::Url;
 use uuid::Uuid;
 
-use super::{Capture, Clock, END_GRACE, Launch, Runtime, Timing, launch, session::Liveness};
+use super::{
+    Capture, Clock, END_GRACE, Launch, Request, Runtime, Timing, launch,
+    session::{Inbound, Liveness, MessageTiming},
+};
 use crate::{
     Exam, ExamConfig, ExamError, ExamHandle, UiNotice, journal::Journal, monitor::Monitor,
 };
@@ -252,6 +255,59 @@ impl Harness {
             .join("exams")
             .join(EXAM.to_string())
             .join(USER.to_string())
+    }
+
+    /// Provides direct access to an actor for tests that control its queues.
+    fn runtime(&mut self, journal: Journal) -> (Runtime<FakeCapture>, mpsc::Sender<Request>) {
+        let state = journal.state();
+        let (requests_tx, requests) = mpsc::channel(1);
+        let (inbound_tx, inbound) = mpsc::channel(4);
+        let (view, _) = watch::channel(crate::ClientView {
+            exam_id: EXAM,
+            connected: false,
+            state,
+            last_error_code: None,
+        });
+        let timing = timing();
+        let runtime = Runtime {
+            exam_id: EXAM,
+            oj_user_id: USER,
+            device_id: DEVICE,
+            instance_id: INSTANCE,
+            monitor: Monitor::for_test(self.base.clone()).unwrap(),
+            cookies: AccodingCookies::from_pairs([("connect.sid".into(), "session".into())])
+                .unwrap(),
+            timing,
+            journal,
+            capture: FakeCapture {
+                script: self.script.clone(),
+                segment_count: self.segment_count,
+                recorder: self.recorder.clone(),
+            },
+            recorder: self.events.take().unwrap(),
+            inbound_tx,
+            inbound,
+            requests,
+            view,
+            session: None,
+            link: None,
+            generation: 1,
+            connected: false,
+            state,
+            last_error_code: None,
+            clock: None,
+            command: None,
+            reconnect_at: None,
+            backoff: timing.reconnect_min,
+            retry_at: None,
+            start_failures: 0,
+            ack_deadline: None,
+            recent_denials: std::collections::HashMap::new(),
+            done: false,
+            storage_retry_at: None,
+            sent_through: 0,
+        };
+        (runtime, requests_tx)
     }
 
     fn block_journal_writes(&self) -> std::path::PathBuf {
@@ -621,6 +677,65 @@ async fn reconnect_sync_updates_the_exit_boundary_without_reopening_the_preexam_
 }
 
 #[tokio::test]
+async fn shutdown_uses_a_queued_sync_from_the_current_connection() {
+    let start_at = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(60);
+    let end_at = start_at + Duration::from_secs(60);
+    let sync = |phase, server_time| ServerMessage::Sync {
+        phase,
+        server_time,
+        start_at,
+        end_at,
+        recording_policy: RecordingPolicy::new(30, 15).unwrap(),
+        ack_event_through: 0,
+    };
+    for (phase, old_time) in [
+        (ExamPhase::Scheduled, OffsetDateTime::UNIX_EPOCH),
+        (ExamPhase::Ended, end_at),
+    ] {
+        let mut harness = Harness::new().await;
+        let journal = Journal::open(&harness.candidate_dir()).await.unwrap();
+        let (mut runtime, requests) = harness.runtime(journal);
+        let timing = MessageTiming {
+            received_at: Instant::now(),
+            since_hello: Duration::ZERO,
+        };
+        runtime.handle_message(sync(phase, old_time), timing).await;
+        assert!(runtime.allow_shutdown().await);
+        runtime.drop_link();
+
+        for (generation, message) in [
+            (runtime.generation, sync(ExamPhase::Running, start_at)),
+            (runtime.generation - 1, sync(ExamPhase::Ended, end_at)),
+        ] {
+            runtime
+                .inbound_tx
+                .try_send(Inbound::Message {
+                    generation,
+                    message,
+                    timing,
+                })
+                .unwrap();
+        }
+
+        assert!(!runtime.allow_shutdown().await);
+        let view = runtime.view.subscribe();
+        let task = tokio::spawn(runtime.run());
+        let handle = ExamHandle {
+            requests,
+            view,
+            task,
+        };
+        assert!(matches!(
+            handle.try_shutdown().await,
+            Err(ExamError::ReportingPending)
+        ));
+        assert_eq!(harness.script.calls(), Vec::<&str>::new());
+        handle.shutdown().await.unwrap();
+        assert_eq!(harness.script.calls(), ["stop"]);
+    }
+}
+
+#[tokio::test]
 async fn commands_drive_the_recording_through_the_end_handshake() {
     let mut harness = Harness::new().await;
     let (mut conn, handle) = harness.connected(ExamPhase::Running).await;
@@ -970,7 +1085,7 @@ async fn shutdown_stops_capture_and_closes_the_connection() {
 
 #[tokio::test(start_paused = true)]
 async fn a_full_send_queue_cannot_hold_recording_past_the_offline_deadline() {
-    let harness = Harness::new().await;
+    let mut harness = Harness::with_event_capacity(1).await;
     let mut journal = Journal::open(&harness.candidate_dir()).await.unwrap();
     let state = state(ExecutionState::Recording, RecordingState::Capturing);
     journal.set_state(state);
@@ -978,64 +1093,24 @@ async fn a_full_send_queue_cannot_hold_recording_past_the_offline_deadline() {
 
     let (link, mut stalled_session) = mpsc::channel(1);
     link.try_send(ClientMessage::Heartbeat).unwrap();
-    let (recorder_tx, recorder) = mpsc::channel(1);
-    recorder_tx
+    harness
+        .recorder
         .try_send(RecorderEvent::SegmentFinalized(segment(1)))
         .unwrap();
-    let (requests_tx, requests) = mpsc::channel(1);
-    let (inbound_tx, inbound) = mpsc::channel(1);
-    let (view_tx, mut view) = watch::channel(crate::ClientView {
-        exam_id: EXAM,
-        connected: true,
-        state,
-        last_error_code: None,
-    });
     let server_time = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(120);
-    let timing = timing();
-    let runtime = Runtime {
-        exam_id: EXAM,
-        oj_user_id: USER,
-        device_id: DEVICE,
-        instance_id: INSTANCE,
-        monitor: Monitor::for_test(harness.base.clone()).unwrap(),
-        cookies: AccodingCookies::from_pairs([("connect.sid".into(), "session".into())]).unwrap(),
-        timing,
-        journal,
-        capture: FakeCapture {
-            script: harness.script.clone(),
-            segment_count: 1,
-            recorder: harness.recorder.clone(),
-        },
-        recorder,
-        inbound_tx,
-        inbound,
-        requests,
-        view: view_tx,
-        session: None,
-        link: Some(link),
-        generation: 1,
-        connected: true,
-        state,
-        last_error_code: None,
-        clock: Some(Clock {
-            server_time,
-            at: Instant::now(),
-            start_at: OffsetDateTime::UNIX_EPOCH,
-            end_at: server_time - END_GRACE + Duration::from_secs(2),
-            start_uncertainty: time::Duration::ZERO,
-            started_before_sync: false,
-        }),
-        command: None,
-        reconnect_at: None,
-        backoff: Duration::from_secs(60),
-        retry_at: None,
-        start_failures: 0,
-        ack_deadline: None,
-        recent_denials: std::collections::HashMap::new(),
-        done: false,
-        storage_retry_at: None,
-        sent_through: 0,
-    };
+    let (mut runtime, requests) = harness.runtime(journal);
+    runtime.link = Some(link);
+    runtime.connected = true;
+    runtime.clock = Some(Clock {
+        server_time,
+        at: Instant::now(),
+        start_at: OffsetDateTime::UNIX_EPOCH,
+        end_at: server_time - END_GRACE + Duration::from_secs(2),
+        start_uncertainty: time::Duration::ZERO,
+        started_before_sync: false,
+    });
+    runtime.backoff = Duration::from_secs(60);
+    let mut view = runtime.view.subscribe();
     let task = tokio::spawn(runtime.run());
 
     timeout(
@@ -1061,7 +1136,7 @@ async fn a_full_send_queue_cannot_hold_recording_past_the_offline_deadline() {
     );
 
     let handle = ExamHandle {
-        requests: requests_tx,
+        requests,
         view,
         task,
     };

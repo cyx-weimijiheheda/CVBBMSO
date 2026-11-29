@@ -406,7 +406,7 @@ impl<C: Capture> Runtime<C> {
                     Some(Request::Notice(UiNotice::NavigationDenied { target_origin })) => {
                         self.navigation_denied(target_origin).await;
                     }
-                    Some(Request::TryShutdown(reply)) if !self.can_shut_down() => {
+                    Some(Request::TryShutdown(reply)) if !self.allow_shutdown().await => {
                         let _ = reply.send(Err(ExamError::ReportingPending));
                     }
                     Some(Request::TryShutdown(reply) | Request::Shutdown(reply)) => {
@@ -438,7 +438,15 @@ impl<C: Capture> Runtime<C> {
         }
     }
 
-    fn can_shut_down(&self) -> bool {
+    async fn allow_shutdown(&mut self) -> bool {
+        // A reconnect sync or final ACK already queued takes precedence over
+        // the close request. Bound the drain to reports pending at this point.
+        for _ in 0..self.inbound.len() {
+            let Ok(inbound) = self.inbound.try_recv() else {
+                break;
+            };
+            self.handle_inbound(inbound).await;
+        }
         match self.state.execution {
             ExecutionState::Finished => true,
             ExecutionState::Ready => self.clock.is_some_and(|clock| {
