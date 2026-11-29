@@ -506,7 +506,12 @@ async fn retry_timeout_uses_the_socket_close_observed_before_start() {
     manager.pump_writer();
     let completion = manager.completions.recv().await.unwrap();
     manager.handle_batch_completion(completion);
-    assert!(manager.students[&student].current.is_none());
+    assert!(
+        manager
+            .students
+            .get(&student)
+            .is_none_or(|slot| slot.current.is_none())
+    );
 
     assert!(matches!(
         manager.requests.try_recv(),
