@@ -178,7 +178,7 @@ Windows 和 macOS 均按主显示器的原像素尺寸采集 BGRA。新录像在
 
 续录沿用首个已封存分片的编码尺寸和 AVC 配置，包括旧版的原分辨率录像。重新启动采集时，将当前画面等比缩小到既有轨道能容纳的尺寸，画面不足时居中补黑。采集期间主显示器尺寸变化会触发原有的采集故障处理，已封存分片保留。
 
-以一段首个采样点为起点，当下一帧达到 `segment_duration_secs` 时轮转。录制线程排空并销毁前段的编码器，再用新编码器接收轮转后的第一帧。前段的延迟样本仍写入前段，新段请求关键帧并检查首个输出样本含有 IDR。新段的 AVC 配置与样本内的参数集均须与当前轨道一致，发现变化时报告编码错误。Windows Media Foundation 会对已排空的编码器恢复输入提出额外要求，因此每段使用独立编码器。[Microsoft 的排空说明](https://learn.microsoft.com/en-us/windows/win32/medfound/mft-message-command-drain)
+以一段首个采样点为起点，当下一帧达到 `segment_duration_secs` 时轮转。录制线程排空并销毁前段的编码器，再用新编码器接收轮转后的第一帧。前段的延迟样本仍写入前段，新段请求关键帧并检查首个输出样本含有 IDR。创建新分片时核对编码器的 AVC 配置，与当前轨道不一致时报告编码错误。Windows Media Foundation 会对已排空的编码器恢复输入提出额外要求，因此每段使用独立编码器。[Microsoft 的排空说明](https://learn.microsoft.com/en-us/windows/win32/medfound/mft-message-command-drain)
 
 封存先保存并同步完整 MKV，计算哈希，随后独占发布同编号 JSON。JSON 是封存标记。异常退出若留下只有 MKV 的旧文件，再次使用该序号前会把旧文件保存在同目录的 `*.orphan` 中。已封存分片、旧文件和其他写入者的临时文件均不得覆盖。采集工作线程中断后，Recorder 从磁盘恢复已封存分片，并沿同一事件通道补送尚未排入的分片元信息。下一次录制从最后一个已封存序号继续。
 

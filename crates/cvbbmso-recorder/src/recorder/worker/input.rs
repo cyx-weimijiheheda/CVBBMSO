@@ -103,20 +103,25 @@ fn fit(source: (u32, u32), canvas: (u32, u32)) -> (u32, u32) {
     let scaled_width = source_width * u64::from(height);
     let scaled_height = source_height * u64::from(width);
     if scaled_width <= scaled_height {
-        let fitted_width = u32::try_from(scaled_width.div_ceil(source_height))
-            .expect("fitted width is bounded by the canvas and source");
+        // Even rounded up, scaled_width / source_height is at most width.
+        #[allow(clippy::cast_possible_truncation)]
+        let fitted_width = scaled_width.div_ceil(source_height) as u32;
         (fitted_width, height)
     } else {
-        let fitted_height = u32::try_from(scaled_height.div_ceil(source_width))
-            .expect("fitted height is bounded by the canvas and source");
+        // Even rounded up, scaled_height / source_width is at most height.
+        #[allow(clippy::cast_possible_truncation)]
+        let fitted_height = scaled_height.div_ceil(source_width) as u32;
         (width, fitted_height)
     }
 }
 
 fn scale_edge(edge: usize, source: usize, target: usize) -> usize {
-    // All three values came from u32 dimensions, so their product fits u64.
+    // The axes fit u32 and the edge is at most the nonzero target length.
+    // The product fits u64, and the quotient is at most source.
     let scaled = edge as u64 * source as u64 / target as u64;
-    usize::try_from(scaled).expect("scaled edge is bounded by the source")
+    #[allow(clippy::cast_possible_truncation)]
+    let scaled = scaled as usize;
+    scaled
 }
 
 /// Box filter over the source pixels that map to each output pixel.
@@ -137,8 +142,11 @@ fn scale_row(source: &[u8], stride: usize, target: &mut [u8], width: usize) {
         }
         let count = ((next - first) * rows) as u64;
         for (channel, sum) in pixel.iter_mut().zip(sums) {
-            *channel = u8::try_from((sum + count / 2) / count)
-                .expect("averaged pixel channel is bounded by the source");
+            // Only downscaling is allowed, so every box contains pixels.
+            // Its rounded average is at most the largest u8 channel value.
+            #[allow(clippy::cast_possible_truncation)]
+            let average = ((sum + count / 2) / count) as u8;
+            *channel = average;
         }
     }
 }
@@ -170,11 +178,23 @@ mod tests {
             ((319, 239), (320, 240)),
             ((1, 1), (2, 2)),
             ((1, u32::MAX), (2, 360)),
-            ((u32::MAX, 1), (65534, 2)),
+            ((u32::MAX, 1), (65_534, 2)),
             ((u32::MAX, u32::MAX), (360, 360)),
         ] {
             assert_eq!(default_dimensions(source), expected);
         }
+    }
+
+    #[test]
+    fn scale_edges_cover_the_source_with_nonempty_boxes() {
+        let edges = (0..=3).map(|edge| scale_edge(edge, 8, 3));
+        assert!(edges.eq([0, 2, 5, 8]));
+        let largest_axis = u32::MAX as usize;
+        assert_eq!(scale_edge(1, largest_axis, 1), largest_axis);
+        assert_eq!(
+            scale_edge(largest_axis, largest_axis, largest_axis),
+            largest_axis
+        );
     }
 
     #[test]

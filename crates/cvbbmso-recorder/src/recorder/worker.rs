@@ -293,15 +293,6 @@ impl<E: VideoEncoder> Segment<E> {
             if self.buffered > MAX_SEGMENT_BYTES {
                 return Err(encode_error("encoded segment exceeds the buffering limit"));
             }
-            if let Some((_, _, config)) = layout
-                && !config
-                    .matches_sample(&sample.data)
-                    .map_err(container_error)?
-            {
-                return Err(encode_error(
-                    "AVC configuration changed within the recording",
-                ));
-            }
             writer.push(sample).map_err(container_error)?;
         }
         Ok(())
