@@ -16,7 +16,7 @@ GitHub Release 提供的 `-candidate.dmg` 包含 ad hoc 签名的 App 和 helper
 
 ## 守卫与恢复
 
-应用安装在 `/Library/Application Support/com.cvbbmso-client/CVBBMSO.app`。包内的 `Contents/Helpers/cvbbmso-pf` 负责 PF、看门狗和 launchd 恢复。管理员操作先把 App 复制到 root 保护的临时目录，核验整包签名，并将签名摘要与正在运行的 App 对照。升级会先确认旧会话已恢复，并持有会话锁更换 App 和 helper。
+应用安装在 `/Library/Application Support/com.cvbbmso-client/CVBBMSO.app`。包内的 `Contents/Helpers/cvbbmso-pf` 负责 PF、看门狗和 launchd 恢复。管理员操作先把 App 复制到 root 保护的临时目录，核验整包签名，并将签名摘要与正在运行的 App 对照。升级时，安装器持有会话锁更换 App，再由新版 helper 恢复旧会话留下的状态。活动会话会阻止升级。恢复失败时，安装器还原旧 App，保留恢复记录。
 
 正常退出时等客户端清理守卫。异常退出时保留已安装的 App 和 `/Library/Application Support/com.cvbbmso/` 下的恢复记录，看门狗和 launchd 会继续尝试恢复。确认客户端已经退出后，管理员可手动触发恢复。
 
