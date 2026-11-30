@@ -17,7 +17,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 openh264.workspace = true
