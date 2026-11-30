@@ -80,6 +80,7 @@ Windows 使用 WinINet、WinHTTP 与代理环境变量；macOS 使用 SystemConf
 ## 启动预检
 
 - **调用时机**：`cvbbmso-client` 在应用启动时调用一次；预检失败后应用保留，用户重试进入考试时再次调用。
+- **监考服务探测**：直连 `GET /api/health`，首次连接限时 3 秒，请求限时 5 秒。遇到超时或临时套接字错误时等待 500 毫秒后重试一次，重试的连接和请求限时分别为 8 秒和 10 秒。HTTP 探测总时限为 16 秒。证书或主机名校验失败时直接返回不可达。
 - **允许进入考试的条件**：`proxy = clear` 且 `endpoint = reachable`。
 - **阻止进入考试的条件**：`proxy = configured`、`proxy = unknown`、`endpoint = unreachable`，或 `check` 返回 `Err(NetworkError)`。客户端停留在考试外并展示对应错误，等待用户重试。
 - 本 crate 读取当前用户环境并返回检查结果；网络异常的上报与展示由 `cvbbmso-client` 负责。检查与自动修改系统代理属于不同职责。
