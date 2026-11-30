@@ -172,9 +172,13 @@ Windows 的 `set_color_attributes` 设置 `MF_MT_YUV_MATRIX = BT709`、`MF_MT_VI
 
 `open` 验证并保留 `RecordingPolicy`。同一个 `recording/` 目录由一个实例独占，录制和合并任务在运行期间持有相同的文件锁。进程结束会释放锁。旧版目录无需迁移，既有分片仍按原文件名和哈希恢复。
 
-`start` 等到平台采集初始化成功后返回。首帧到达时创建 H.264 编码器，录制中的采集、编码或封存错误通过 `Fault` 通知运行时。采样频率取策略的 `fps`。BGRA 样本转为 BT.709 limited-range NV12，奇数宽高在右边或底边补黑像素。主显示器尺寸在同一次录制中变化时报告采集故障，已封存分片保留。
+`start` 等到首帧被录制流水线接收后返回。录制中的采集、编码或封存错误通过 `Fault` 通知运行时。采样频率取策略的 `fps`。
 
-以一段首个采样点为起点，当下一帧达到 `segment_duration_secs` 时轮转。录制线程排空并销毁前段的编码器，再用新编码器接收轮转后的第一帧。前段的延迟样本仍写入前段，新段请求关键帧并检查首个输出样本含有 IDR。继续录制时核对编码尺寸和 AVC 配置与已封存分片一致。Windows Media Foundation 会对已排空的编码器恢复输入提出额外要求，因此每段使用独立编码器。[Microsoft 的排空说明](https://learn.microsoft.com/en-us/windows/win32/medfound/mft-message-command-drain)
+Windows 和 macOS 均按主显示器的原像素尺寸采集 BGRA。新录像在转为 BT.709 limited-range NV12 前用软件按宽高比缩小，画面高度最多 360 像素，例如 1920×1080 输出为 640×360。较小的源画面保留原像素，奇数边在右侧或底部补黑至偶数。采集、缩放或编码失败沿原流程报错，重试使用相同的尺寸规则。
+
+续录沿用首个已封存分片的编码尺寸和 AVC 配置，包括旧版的原分辨率录像。重新启动采集时，将当前画面等比缩小到既有轨道能容纳的尺寸，画面不足时居中补黑。采集期间主显示器尺寸变化会触发原有的采集故障处理，已封存分片保留。
+
+以一段首个采样点为起点，当下一帧达到 `segment_duration_secs` 时轮转。录制线程排空并销毁前段的编码器，再用新编码器接收轮转后的第一帧。前段的延迟样本仍写入前段，新段请求关键帧并检查首个输出样本含有 IDR。创建新分片时核对编码器的 AVC 配置，与当前轨道不一致时报告编码错误。Windows Media Foundation 会对已排空的编码器恢复输入提出额外要求，因此每段使用独立编码器。[Microsoft 的排空说明](https://learn.microsoft.com/en-us/windows/win32/medfound/mft-message-command-drain)
 
 封存先保存并同步完整 MKV，计算哈希，随后独占发布同编号 JSON。JSON 是封存标记。异常退出若留下只有 MKV 的旧文件，再次使用该序号前会把旧文件保存在同目录的 `*.orphan` 中。已封存分片、旧文件和其他写入者的临时文件均不得覆盖。采集工作线程中断后，Recorder 从磁盘恢复已封存分片，并沿同一事件通道补送尚未排入的分片元信息。下一次录制从最后一个已封存序号继续。
 
@@ -182,7 +186,7 @@ Windows 的 `set_color_attributes` 设置 `MF_MT_YUV_MATRIX = BT709`、`MF_MT_VI
 
 通道满时，分片元信息按序等待转发，停录和合并可以继续。接收端保持打开时，`finish` 成功返回前会等待所有积压事件进入接收端。调用方应在等待 `finish` 时并行读取事件，成功后排空已就绪事件，记录全部分片后再记录最终摘要。关闭或丢弃接收端后，本地合并仍可完成并返回摘要。
 
-合成帧验收通过公开 `Recorder` 方法走采样后的完整路径，覆盖跨段封存与 MP4 合并。需要运行平台编码器时，可显式执行以下测试。
+合成帧验收通过公开 `Recorder` 方法走采样后的完整路径，覆盖 360p 输出、跨段封存、续录与 MP4 合并。需要运行平台编码器时，可显式执行以下测试。
 
 ```sh
 cargo test -p cvbbmso-recorder --locked records_synthetic_frames_across_rotation_with_the_native_encoder -- --ignored

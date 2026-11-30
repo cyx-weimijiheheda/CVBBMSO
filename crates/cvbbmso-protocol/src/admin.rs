@@ -139,6 +139,28 @@ pub struct IncidentFilter {
     pub oj_user_id: Option<i64>,
 }
 
+/// Selects a page of incidents in descending occurrence order.
+#[derive(Debug, Deserialize)]
+pub struct IncidentPageQuery {
+    /// Return only incidents affecting this Accoding user ID when provided.
+    pub oj_user_id: Option<i64>,
+    /// Incident ID of the last row on the previous page.
+    pub before: Option<Uuid>,
+    /// Write watermark to reuse when continuing or revisiting a snapshot.
+    pub snapshot: Option<i64>,
+}
+
+/// A page of incidents ordered by occurrence time and incident UUID, both descending.
+#[derive(Debug, Serialize)]
+pub struct IncidentPage {
+    /// Up to 20 incident records.
+    pub items: Vec<Incident>,
+    /// UUID cursor for the next older page, or null at the end.
+    pub next_before: Option<Uuid>,
+    /// Decimal write watermark to reuse when requesting another page.
+    pub snapshot: String,
+}
+
 /// A reliable event persisted for a student.
 #[derive(Debug, Serialize)]
 pub struct Event {

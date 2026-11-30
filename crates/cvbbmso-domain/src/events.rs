@@ -207,15 +207,15 @@ pub(crate) async fn has_unrestored_connection_loss(
 ) -> Result<bool, DomainError> {
     use incident::Column;
 
-    // The rowid records SQLite insertion order even when a loss and its recovery
-    // share a timestamp. Their random UUIDs are only a display-order tiebreaker.
+    // Use insertion order even when a loss and its recovery share a timestamp.
+    // Their random UUIDs are only a display-order tiebreaker.
     let latest = incident::Entity::find()
         .select_only()
         .columns([Column::Kind, Column::OccurredAt])
         .filter(Column::ExamId.eq(&key.exam))
         .filter(Column::OjUserId.eq(key.user))
         .filter(Column::Kind.is_in(["connection_lost", "connection_restored"]))
-        .order_by_desc(Expr::col("rowid"))
+        .order_by_desc(Column::WriteId)
         .limit(1)
         .into_tuple::<(String, String)>()
         .one(tx)
@@ -253,6 +253,7 @@ async fn save_incident(
     detail: Option<String>,
 ) -> Result<(), DomainError> {
     incident::Entity::insert(incident::ActiveModel {
+        write_id: sea_orm::NotSet,
         incident_id: Set(Uuid::new_v4().to_string()),
         exam_id: Set(key.exam.clone()),
         oj_user_id: Set(key.user),

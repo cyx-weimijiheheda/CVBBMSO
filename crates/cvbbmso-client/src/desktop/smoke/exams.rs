@@ -26,12 +26,13 @@ use tokio::sync::{Notify, watch};
 
 use super::{
     AppHandle, DEADLINE, EXAM_TITLE, Emitter, Error, EventTarget, ExamPhase, HeaderMap,
-    OffsetDateTime, Response, Router, SocketAddr, StatusCode, UI, Url, Uuid, WebviewWindow,
-    check_ipc, evaluate, exam_list, expect_denial, get, io, mpsc, oneshot, open_fixture_browser,
-    timeout, tls, wait_for,
+    OffsetDateTime, Response, Router, SocketAddr, StatusCode, UI, Url, Uuid, Webview,
+    WebviewWindow, check_ipc, evaluate, exam_list, expect_denial, get, io, mpsc, oneshot,
+    open_fixture_browser, timeout, tls, wait_for, wait_for_webview,
 };
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
+use tauri::Manager;
 
 pub(super) const FIRST: Uuid = Uuid::from_u128(0x10);
 pub(super) const SECOND: Uuid = Uuid::from_u128(0x20);
@@ -323,7 +324,7 @@ async fn probe_value(ui: &WebviewWindow) -> Result<Value, Error> {
         "exam IPC reply",
     )
     .await?;
-    evaluate(ui, "window.examProbe").await
+    evaluate(ui.as_ref(), "window.examProbe").await
 }
 
 fn sync(phase: ExamPhase) -> ServerMessage {
@@ -343,14 +344,11 @@ fn sync(phase: ExamPhase) -> ServerMessage {
     }
 }
 
-async fn open_enrolled_fixture(
-    app: &AppHandle,
-    ui: &WebviewWindow,
-) -> Result<WebviewWindow, Error> {
+async fn open_enrolled_fixture(app: &AppHandle, ui: &WebviewWindow) -> Result<Webview, Error> {
     let oj = open_fixture_browser(app, ui).await?;
     check_ipc(ui, &oj).await?;
     oj.eval("location.assign('/rotate')")?;
-    wait_for(
+    wait_for_webview(
         &oj,
         "document.title === 'Fixture updated'",
         "enrolled student",
@@ -401,7 +399,7 @@ pub(super) async fn exercise(
     ui.eval("Date.now = window.originalExamClock; delete window.originalExamClock;")?;
     assert_eq!(
         evaluate(
-            ui,
+            ui.as_ref(),
             "document.querySelector('#current-exam-title').textContent"
         )
         .await?,
@@ -486,7 +484,7 @@ async fn close_waiting_exam(
     wait_for(ui, "window.examEvents.at(-1)?.last_error_code === 'INTERNAL_ERROR' && document.querySelector('#current-exam').hidden", "closed exam ignoring a queued status event").await?;
     assert_eq!(
         evaluate(
-            ui,
+            ui.as_ref(),
             "!document.querySelector('#exams').textContent.includes('Ended fixture exam')"
         )
         .await?,
@@ -498,7 +496,7 @@ async fn close_waiting_exam(
 
 async fn recover_exam(
     ui: &WebviewWindow,
-    oj: &WebviewWindow,
+    oj: &Webview,
     first: Connection,
     fixture: &mut Fixture,
     foreign: SocketAddr,
@@ -520,7 +518,7 @@ async fn recover_exam(
     assert_eq!(fixture.auth.other_handshakes.load(Ordering::Relaxed), 0);
 
     oj.eval("location.assign('/relogin/empty')")?;
-    wait_for(
+    wait_for_webview(
         oj,
         "document.title === 'Fixture session cleared'",
         "the temporarily empty native cookie store",
@@ -529,13 +527,16 @@ async fn recover_exam(
     // The next retry is four seconds later, so the sampler sees the empty
     // store before the runtime attempts the original credential again.
     timeout(DEADLINE, fixture.auth.stale_handshake.notified()).await?;
-    ui.eval("document.querySelector('#open').click()")?;
-    wait_for(
-        oj,
-        "document.title === 'Fixture login' && location.pathname === '/user/login'",
-        "the re-login button opening the login form",
-    )
-    .await?;
+    assert_eq!(
+        evaluate(oj, "window.name = 'previous-fixture-contents'").await?,
+        "previous-fixture-contents"
+    );
+    let oj = open_fixture_browser(ui.app_handle(), ui).await?;
+    assert_ne!(
+        evaluate(&oj, "window.name").await?,
+        "previous-fixture-contents",
+        "re-login retained history from the previous contents"
+    );
     oj.eval("location.assign('/relogin/same')")?;
     wait_for(ui, "window.examEvents.some(view => !view.connected && view.last_error_code === 'INTERNAL_ERROR')", "the monitor's temporary rejection of the renewed cookie").await?;
     assert_eq!(fixture.auth.renewed_checks.load(Ordering::Relaxed), 1);
@@ -554,7 +555,7 @@ async fn recover_exam(
     }
     assert_eq!(fixture.auth.renewed_checks.load(Ordering::Relaxed), 2);
     assert_eq!(fixture.auth.other_handshakes.load(Ordering::Relaxed), 0);
-    assert_eq!(evaluate(ui, "!/other-candidate|renewed-candidate/.test(document.body.innerText + JSON.stringify(window.examEvents))").await?, true);
+    assert_eq!(evaluate(ui.as_ref(), "!/other-candidate|renewed-candidate/.test(document.body.innerText + JSON.stringify(window.examEvents))").await?, true);
     println!(
         "After a temporary verification failure, inspecting the same cookie recovered the original candidate and delivered only the queued origins."
     );
@@ -562,7 +563,7 @@ async fn recover_exam(
 }
 
 async fn block_cross_site(
-    oj: &WebviewWindow,
+    oj: &Webview,
     foreign: SocketAddr,
     hits: &AtomicUsize,
     decisions: &mut mpsc::UnboundedReceiver<(&'static str, Url)>,
@@ -609,7 +610,7 @@ async fn check_pending_open(
     );
     assert_eq!(
         evaluate(
-            ui,
+            ui.as_ref(),
             "document.querySelector('#current-exam').hidden && window.examEvents.length === 0"
         )
         .await?,
@@ -646,7 +647,7 @@ async fn check_pending_open(
     )
     .await?;
     timeout(DEADLINE, cancelled.closed).await??;
-    assert_eq!(evaluate(ui, "window.examEvents.length").await?, 0);
+    assert_eq!(evaluate(ui.as_ref(), "window.examEvents.length").await?, 0);
     Ok(first_attempt.hello)
 }
 
@@ -662,7 +663,7 @@ async fn check_sanitized_error(ui: &WebviewWindow, first: &Connection) -> Result
     probe(ui, "window.__TAURI__.core.invoke('get_exam_status')")?;
     let previous = probe_value(ui).await?["value"].clone();
     assert_eq!(previous["last_error_code"], error_code::INTERNAL_ERROR);
-    assert_eq!(evaluate(ui, "!JSON.stringify(window.examEvents).includes('synthetic-v2') && !document.body.innerText.includes('synthetic-v2')").await?, true);
+    assert_eq!(evaluate(ui.as_ref(), "!JSON.stringify(window.examEvents).includes('synthetic-v2') && !document.body.innerText.includes('synthetic-v2')").await?, true);
     Ok(previous)
 }
 

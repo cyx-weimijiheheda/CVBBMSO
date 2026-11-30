@@ -2,9 +2,9 @@ use std::{io, path::Path, ptr::NonNull, sync::mpsc, time::Duration};
 
 use block2::RcBlock;
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
-use objc2_foundation::{NSArray, NSHTTPCookie};
+use objc2_foundation::{NSArray, NSHTTPCookie, NSURL};
 use objc2_web_kit::WKWebView;
-use tauri::WebviewWindow;
+use tauri::Webview;
 use url::Url;
 
 #[path = "macos/authorization.rs"]
@@ -13,6 +13,8 @@ pub(super) mod authorization;
 mod cookie_scope;
 
 use super::admission::Failure;
+use super::browser::is_home;
+use crate::policy::permits;
 use cookie_scope::matches_cookie;
 
 #[cfg(not(test))]
@@ -54,8 +56,41 @@ pub(super) fn screen_permission() -> Result<(), Failure> {
     }
 }
 
+pub(super) fn go_back(browser: &Webview, login: Url) -> tauri::Result<()> {
+    let home = login.join("/index").map_err(tauri::Error::InvalidUrl)?;
+    let home = serde_json::to_string(home.as_str()).map_err(io::Error::other)?;
+    let origin = login.origin();
+    let browser_for_home = browser.clone();
+    browser.with_webview(move |native| {
+        // SAFETY: Tauri supplies the live WKWebView on its UI thread. The
+        // target item is taken from that same view's current back list.
+        unsafe {
+            let webview = &*native.inner().cast::<WKWebView>();
+            let Some(current) = webview.URL().as_deref().and_then(parse_native_url) else {
+                return;
+            };
+            if !permits(&origin, &current) || current.path() == login.path() || is_home(&current) {
+                return;
+            }
+            if let Some(item) = webview.backForwardList().backItem()
+                && parse_native_url(&item.URL()).is_some_and(|previous| {
+                    permits(&origin, &previous) && previous.path() != login.path()
+                })
+            {
+                let _ = webview.goToBackForwardListItem(&item);
+                return;
+            }
+        }
+        let _ = browser_for_home.eval(format!("window.location.replace({home})"));
+    })
+}
+
+fn parse_native_url(url: &NSURL) -> Option<Url> {
+    Url::parse(&url.absoluteString()?.to_string()).ok()
+}
+
 pub(super) fn cookie_pairs(
-    browser: &WebviewWindow,
+    browser: &Webview,
     identity: Url,
 ) -> tauri::Result<Vec<(String, String)>> {
     // Tauri's URL helper uses Wry's exact-domain lookup on WebKit. Read the
@@ -95,7 +130,7 @@ pub(super) fn cookie_pairs(
 }
 
 #[cfg(test)]
-pub(super) fn assert_locked(browser: &WebviewWindow) -> tauri::Result<()> {
+pub(super) fn assert_locked(browser: &Webview) -> tauri::Result<()> {
     let (send, receive) = mpsc::channel();
     browser.with_webview(move |native| {
         // SAFETY: The smoke environment runs macOS 13.3 or later. This is the

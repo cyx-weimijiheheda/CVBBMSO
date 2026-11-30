@@ -16,7 +16,7 @@
 
 同源弹窗链接在现有 Accoding 窗口打开。客户端根据身份接口 URL 读取原生 Cookie Store，并保留适用的 HttpOnly 会话和附加 Cookie。界面只显示是否读取到会话，Cookie 原值仅供 Rust 使用。
 
-运行 `cargo test --release --locked -p cvbbmso-client --bin cvbbmso-client -- --native-smoke` 可在交互式桌面验证预检失败后的重试、两类 WebView 的权限隔离、导航、Release 调试设置、合成 Cookie 更新以及关闭并重新打开 Accoding 窗口后的会话保留。该测试使用模拟 Accoding 登录页和合成会话。将末尾参数换为 `--native-smoke-detected` 可验证检测到虚拟机后的本地阻断与退出。两组冒烟都验证直接调用受限命令不会创建远程 WebView 或外发请求。协议替身绑定回环地址，以临时 TLS 证书和合成凭据验证 HTTPS 接口、WSS 握手及首帧。
+运行 `cargo test --release --locked -p cvbbmso-client --bin cvbbmso-client -- --native-smoke` 可在交互式桌面验证预检重试、WebView 权限隔离、站内返回和刷新、跨源拦截、Release 调试设置、合成 Cookie 更新以及关闭并重新打开 Accoding 窗口后的会话保留。该测试使用模拟 Accoding 登录页和合成会话。将末尾参数换为 `--native-smoke-detected` 可验证检测到虚拟机后的本地阻断与退出。两组冒烟都验证直接调用受限命令不会创建远程 WebView 或外发请求。协议替身绑定回环地址，以临时 TLS 证书和合成凭据验证 HTTPS 接口、WSS 握手及首帧。
 
 将末尾参数换为 `--native-exam-smoke`，可用回环 HTTPS/WSS 服务和合成 Cookie 验证入场、重登、断线恢复、导航事件和退出。退出用例覆盖开考前离场和关闭客户端、确认窗跨过开考时间、原生退出及收尾确认前后的行为。测试也会恢复两段由 Recorder 原生编码合成帧生成的 MKV，核对录像摘要、文件 SHA-256 和结束 ACK。测试子进程使用临时证书，准入替身仅编译到测试程序。
 
@@ -32,6 +32,7 @@
 | `admission_status` | `{ retry: bool }` | `{ status, reason? }` | 读取正式准入状态，或重试可恢复的失败。仅本地控制窗可调用 |
 | `admission-status` 事件 | 无 | `{ status, reason? }` | 定向通知本地控制窗正式准入状态变化 |
 | `authorize_macos_egress` | 无 | `()` | macOS 引导窗口发起一次系统管理员授权。同一进程只允许一个在途请求。取消或失败由 `admission-status` 报告。窗口或状态不符合要求时返回 `authorization_unavailable` |
+| `navigate_accoding` | `{ action: "back" \| "reload" }` | `()` | 准入后仅 Accoding 窗口的本地工具栏可调用。请求返回本站上一条历史或刷新当前页。首页和登录页上的返回不改变页面。无法发出导航请求时返回错误 |
 | `list_exams` | 无 | `ExamSummary[]` | 使用当前 Cookie 调用 `GET /api/exams` |
 | `open_exam` | `{ exam_id: uuid }` | `{ "connected": true }` | 调用 `Exam::connect`，等待初始 `sync` 后返回。已结束时返回 `exam_ended`。网络、出站守卫和权限预检已在启动时完成 |
 | `get_exam_status` | 无 | `ClientView` 或 `null` | 读取当前考试状态快照 |
@@ -94,6 +95,12 @@ Release 桌面冒烟使用替身检查权限顺序、并发重试、macOS 录屏
 ## 受控浏览器规范
 
 固定允许的网页 Origin 为 `https://accoding.buaa.edu.cn`。保留正常浏览器中的 Accoding 登录、题目、编辑、输入法、剪贴板与提交功能；主框架导航、弹窗和重定向限定同 Origin。客户端提供精简窗口：地址栏、自由标签页和外部协议入口关闭；Release 模式保持开发者工具与调试快捷键关闭。
+
+Accoding 窗口顶部的本地工具栏提供「返回」和「刷新」。返回使用浏览器当前历史的上一条站内记录，支持页面内路由。上一条记录无法确认或只有登录页时，返回 Accoding 首页（`/index`）。首页和登录页上的返回保持当前页，刷新重新加载当前页。
+
+Windows 工具栏发出返回请求后即可再次点击，返回结果由页面变化体现。站点取消返回时，页面停留在原处。
+
+隐藏再打开窗口会保留页面和历史。显式重新登录时，同一窗口重新创建内容 WebView，沿用浏览器的应用数据存储，并从登录页开始新的历史。远程网页无权调用工具栏命令。
 
 Windows 基于 WebView2 配置 `AreDevToolsEnabled=false`、`AreBrowserAcceleratorKeysEnabled=false`；macOS 基于 WKWebView 配置 `isInspectable=false`。资源访问限制由 WebView 平台适配与 OJ 的 CSP 协作，URL 校验以解析后的协议、主机和端口为准。剪贴板是保留的浏览器能力。
 

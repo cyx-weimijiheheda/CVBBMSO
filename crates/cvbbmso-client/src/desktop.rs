@@ -1,6 +1,7 @@
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, sync::Mutex};
 
 mod admission;
+mod browser;
 mod exam;
 #[cfg(test)]
 mod smoke;
@@ -11,15 +12,15 @@ use cvbbmso_protocol::ExamSummary;
 use reqwest::StatusCode;
 use serde::Serialize;
 use tauri::{
-    AppHandle, Emitter, EventTarget, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
-    WindowEvent, Wry, async_runtime, webview::NewWindowResponse,
+    AppHandle, Emitter, EventTarget, Manager, Webview, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent, Wry, async_runtime, webview::NewWindowResponse,
 };
 use url::Url;
 
 use crate::{
     host_probe,
     monitor::{Monitor, MonitorError},
-    policy::{IDENTITY_URL, LOGIN_URL, permits, server_origin},
+    policy::{IDENTITY_URL, LOGIN_URL, server_origin},
     preflight::{Preflight, Verdict},
 };
 
@@ -29,12 +30,14 @@ mod platform;
 
 const UI: &str = "student";
 const OJ: &str = "accoding";
+const OJ_WINDOW: &str = "accoding-window";
 const SESSION_EVENT: &str = "accoding-session";
 
 struct Desktop {
     login: Url,
     identity: Url,
     data_dir: PathBuf,
+    browser_opening: Mutex<()>,
     monitor: Result<Monitor, MonitorError>,
     #[cfg(test)]
     blocked: Option<tokio::sync::mpsc::UnboundedSender<(&'static str, Url)>>,
@@ -66,6 +69,7 @@ impl Desktop {
             login: Url::parse(LOGIN_URL)?,
             identity: Url::parse(IDENTITY_URL)?,
             data_dir,
+            browser_opening: Mutex::new(()),
             monitor: Monitor::new(origin),
             #[cfg(test)]
             blocked: None,
@@ -157,6 +161,7 @@ fn builder() -> tauri::Builder<Wry> {
             #[cfg(target_os = "macos")]
             admission::authorize_macos_egress,
             open_accoding,
+            browser::navigate_accoding,
             inspect_session,
             list_exams,
             exam::open_exam,
@@ -165,28 +170,25 @@ fn builder() -> tauri::Builder<Wry> {
             exam::confirm_exit,
         ])
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                match window.label() {
-                    UI => {
-                        api.prevent_close();
-                        #[cfg(target_os = "macos")]
-                        if window
-                            .app_handle()
-                            .state::<admission::Admission>()
-                            .is_authorizing()
-                        {
-                            return;
-                        }
-                        let _ = window.app_handle().emit_to(
-                            EventTarget::webview(UI),
-                            "confirm-exit",
-                            (),
-                        );
-                    }
-                    // Keep the current page and session cookies in the existing WebView.
-                    OJ if window.hide().is_ok() => api.prevent_close(),
-                    _ => {}
+            if window.label() == OJ_WINDOW {
+                browser::handle_window_event(window, event);
+                return;
+            }
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == UI
+            {
+                api.prevent_close();
+                #[cfg(target_os = "macos")]
+                if window
+                    .app_handle()
+                    .state::<admission::Admission>()
+                    .is_authorizing()
+                {
+                    return;
                 }
+                let _ = window
+                    .app_handle()
+                    .emit_to(EventTarget::webview(UI), "confirm-exit", ());
             }
         })
 }
@@ -200,21 +202,20 @@ fn build_ui(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .inner_size(560.0, 540.0)
         .min_inner_size(340.0, 320.0)
         .devtools(false)
-        .on_navigation(|url| {
-            // Both local origins belong to Tauri; the app has no remote frontend.
-            let origin = if cfg!(windows) {
-                ("http", Some("tauri.localhost"))
-            } else {
-                ("tauri", Some("localhost"))
-            };
-            (url.scheme(), url.host_str()) == origin
-                && url.port().is_none()
-                && matches!(url.path(), "" | "/" | "/index.html")
-        })
+        .on_navigation(|url| is_local_ui(url) && matches!(url.path(), "" | "/" | "/index.html"))
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;
     schedule_preflight(app, false);
     Ok(window)
+}
+
+fn is_local_ui(url: &Url) -> bool {
+    let origin = if cfg!(windows) {
+        ("http", Some("tauri.localhost"))
+    } else {
+        ("tauri", Some("localhost"))
+    };
+    (url.scheme(), url.host_str()) == origin && url.port().is_none()
 }
 
 fn schedule_preflight(app: &AppHandle, retry: bool) {
@@ -256,99 +257,16 @@ async fn open_accoding(app: AppHandle) -> Result<(), &'static str> {
     }
     app.state::<admission::Admission>().require_ready()?;
     async_runtime::spawn_blocking(move || {
+        let desktop = app.state::<Desktop>();
+        let _opening = desktop.browser_opening.lock().map_err(|_| ERROR)?;
         app.state::<admission::Admission>().require_ready()?;
-        open_browser(&app, &app.state::<Desktop>()).map_err(|_| ERROR)
+        browser::open(&app, &desktop).map_err(|_| ERROR)
     })
     .await
     .map_err(|_| ERROR)?
 }
 
-fn open_browser(app: &AppHandle, desktop: &Desktop) -> tauri::Result<()> {
-    if let Some(existing) = app.get_webview_window(OJ) {
-        if app.state::<exam::ExamSession>().needs_sign_in() {
-            existing.navigate(desktop.login.clone())?;
-        }
-        existing.show()?;
-        return existing.set_focus();
-    }
-
-    std::fs::create_dir_all(&desktop.data_dir)?;
-    let origin = desktop.login.origin();
-    let navigation_app = app.clone();
-    let popup_origin = origin.clone();
-    let popup_app = app.clone();
-    #[cfg(test)]
-    let blocked = desktop.blocked.clone();
-    #[cfg(test)]
-    let blocked_popup = blocked.clone();
-    let browser = WebviewWindowBuilder::new(
-        app,
-        OJ,
-        WebviewUrl::External(Url::parse("about:blank").map_err(tauri::Error::InvalidUrl)?),
-    )
-    .title("Accoding")
-    .inner_size(1120.0, 780.0)
-    .visible(false)
-    .incognito(cfg!(test))
-    .data_directory(desktop.data_dir.join("accoding"))
-    .devtools(false)
-    .on_navigation(move |url| {
-        let allowed = permits(&origin, url);
-        if !allowed {
-            report_denied_origin(&navigation_app, &origin, url);
-        }
-        #[cfg(test)]
-        if !allowed && let Some(report) = &blocked {
-            let _ = report.send(("navigation", url.clone()));
-        }
-        allowed
-    })
-    .on_new_window(move |url, _| {
-        let allowed = permits(&popup_origin, &url);
-        if !allowed {
-            report_denied_origin(&popup_app, &popup_origin, &url);
-        }
-        #[cfg(test)]
-        if !allowed && let Some(report) = &blocked_popup {
-            let _ = report.send(("popup", url.clone()));
-        }
-        if allowed {
-            let app = popup_app.clone();
-            // Reuse the restricted WebView for same-origin target=_blank links.
-            let _ = popup_app.run_on_main_thread(move || {
-                if let Some(browser) = app.get_webview_window(OJ) {
-                    let _ = browser.navigate(url);
-                }
-            });
-        }
-        NewWindowResponse::Deny
-    })
-    .build()?;
-
-    let initialize = || {
-        #[cfg(windows)]
-        platform::lock_down(&browser)?;
-        browser.navigate(desktop.login.clone())?;
-        browser.show()?;
-        browser.set_focus()
-    };
-    if let Err(error) = initialize() {
-        let _ = browser.destroy();
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn report_denied_origin(app: &AppHandle, allowed: &url::Origin, url: &Url) {
-    if let Some(sessions) = app.try_state::<exam::ExamSession>() {
-        sessions.navigation_denied(allowed, url);
-    }
-}
-
-fn read_cookies(
-    browser: &WebviewWindow,
-    identity: Url,
-) -> Result<AccodingCookies, ReadSessionError> {
+fn read_cookies(browser: &Webview, identity: Url) -> Result<AccodingCookies, ReadSessionError> {
     let pairs = platform::cookie_pairs(browser, identity).map_err(|_| ReadSessionError::Native)?;
     AccodingCookies::from_pairs(pairs).map_err(ReadSessionError::Invalid)
 }
@@ -360,9 +278,7 @@ enum ReadSessionError {
 }
 
 async fn current_cookies(app: &AppHandle) -> Result<AccodingCookies, ReadSessionError> {
-    let browser = app
-        .get_webview_window(OJ)
-        .ok_or(ReadSessionError::BrowserClosed)?;
+    let browser = app.get_webview(OJ).ok_or(ReadSessionError::BrowserClosed)?;
     let identity = app.state::<Desktop>().identity.clone();
     async_runtime::spawn_blocking(move || read_cookies(&browser, identity))
         .await

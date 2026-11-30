@@ -17,9 +17,10 @@ use super::{
 use crate::{
     Recorder, RecorderEvent, RecordingError,
     capture::{Frame, SampledFrame},
-    container::{AvcConfig, MkvFile, Sample},
+    container::{AvcConfig, MkvFile, MkvWriter, Sample},
     encode::Nv12Frame,
     recorder::{State, worker::VideoEncoder},
+    store::SegmentStore,
 };
 
 enum Input {
@@ -61,16 +62,20 @@ fn platform_fault() -> RecordingError {
 }
 
 fn push_frame(send: &mpsc::Sender<Input>, width: u32, height: u32, millis: u64) {
+    send.send(Input::Frame(synthetic_frame(width, height, millis)))
+        .expect("submit synthetic frame");
+}
+
+fn synthetic_frame(width: u32, height: u32, millis: u64) -> SampledFrame {
     let level = u8::try_from((millis / 100) % 180 + 50).expect("intensity");
-    send.send(Input::Frame(SampledFrame {
+    SampledFrame {
         elapsed: Duration::from_millis(millis),
         frame: Arc::new(Frame {
             width,
             height,
             pixels: vec![level; width as usize * height as usize * 4],
         }),
-    }))
-    .expect("submit synthetic frame");
+    }
 }
 
 async fn fence(send: &mpsc::Sender<Input>) {
@@ -102,15 +107,23 @@ async fn segment_event(
     meta
 }
 
-struct DelayedEncoder {
+struct DelayedEncoder<const FAIL_OPEN: bool = false> {
+    nv12_len: usize,
     keyframe: bool,
     pending: Option<Sample>,
 }
 
-impl VideoEncoder for DelayedEncoder {
-    fn open(_width: u32, _height: u32, fps: u32) -> Result<Self, RecordingError> {
+impl<const FAIL_OPEN: bool> VideoEncoder for DelayedEncoder<FAIL_OPEN> {
+    fn open(width: u32, height: u32, fps: u32) -> Result<Self, RecordingError> {
         assert_eq!(fps, 10);
+        if FAIL_OPEN {
+            assert_eq!((width, height), (640, 360));
+            return Err(RecordingError::Encoder(Some(io::Error::other(
+                "test encoder rejected 360p",
+            ))));
+        }
         Ok(Self {
+            nv12_len: width as usize * height as usize * 3 / 2,
             keyframe: false,
             pending: None,
         })
@@ -121,7 +134,8 @@ impl VideoEncoder for DelayedEncoder {
         Ok(())
     }
 
-    fn encode(&mut self, _frame: &Nv12Frame, at: Duration) -> Result<Vec<Sample>, RecordingError> {
+    fn encode(&mut self, frame: &Nv12Frame, at: Duration) -> Result<Vec<Sample>, RecordingError> {
+        assert_eq!(frame.as_bytes().len(), self.nv12_len);
         let keyframe = std::mem::take(&mut self.keyframe);
         let sample = Sample {
             timestamp_ms: u64::try_from(at.as_millis()).expect("timestamp"),
@@ -138,6 +152,102 @@ impl VideoEncoder for DelayedEncoder {
     fn config(&self) -> Result<AvcConfig, RecordingError> {
         Ok(AvcConfig::new(SEQUENCE.to_vec(), PICTURE.to_vec()).expect("valid AVC configuration"))
     }
+}
+
+#[tokio::test]
+async fn a_new_recording_keeps_360p_after_reopen_with_a_different_display_size() {
+    let directory = TempDir::new().expect("directory");
+    let (mut recorder, _) = open(&directory).await;
+    let source = drive::<DelayedEncoder>(&mut recorder);
+    recorder.start().await.expect("start");
+    push_frame(&source, 1920, 1080, 0);
+    fence(&source).await;
+    drop(source);
+    recorder.stop().await.expect("seal 360p segment");
+    drop(recorder);
+
+    let (mut recorder, mut events) = open(&directory).await;
+    segment_event(&mut events, 1).await;
+    let source = drive::<DelayedEncoder>(&mut recorder);
+    recorder.start().await.expect("restart with stored layout");
+    push_frame(&source, 800, 450, 0);
+    fence(&source).await;
+    drop(source);
+
+    let summary = recorder.finish().await.expect("merge 360p segments");
+    assert_eq!(summary.segment_count.get(), 2);
+    segment_event(&mut events, 2).await;
+    for index in [1, 2] {
+        let bytes = fs::read(recorder.store.video_path(index)).expect("sealed segment");
+        let file = MkvFile::parse(&bytes).expect("readable segment");
+        assert_eq!((file.width, file.height), (640, 360));
+    }
+}
+
+#[tokio::test]
+async fn rejected_360p_encoder_keeps_the_startup_error_and_retry_resolution() {
+    let directory = TempDir::new().expect("directory");
+    let (mut recorder, _) = open(&directory).await;
+    for _ in 0..2 {
+        recorder.driver = Some(Box::new(|job, stop, ready| {
+            job.run::<DelayedEncoder<true>>(stop, ready, |_, _, started, sink| {
+                let _ = sink(synthetic_frame(1280, 720, 0))?;
+                started();
+                Ok(())
+            })
+        }));
+        assert!(matches!(
+            recorder.start().await,
+            Err(RecordingError::Encoder(Some(error))) if error.to_string() == "test encoder rejected 360p"
+        ));
+    }
+    assert!(matches!(
+        recorder.finish().await,
+        Err(RecordingError::NoSegments)
+    ));
+}
+
+#[tokio::test]
+async fn reopens_a_legacy_high_resolution_track_without_rewriting_the_old_segment() {
+    let directory = TempDir::new().expect("directory");
+    let candidate = candidate_dir(&directory, OJ_USER_ID);
+    let mut store = SegmentStore::open(&candidate).expect("legacy store");
+    let config = AvcConfig::new(SEQUENCE.to_vec(), PICTURE.to_vec()).expect("legacy AVC");
+    let mut writer = MkvWriter::new(config.clone(), 1280, 720);
+    writer
+        .push(Sample {
+            timestamp_ms: 0,
+            keyframe: true,
+            data: vec![0, 0, 0, 3, 0x65, 0x88, 0x84],
+        })
+        .expect("legacy sample");
+    let original = writer.finish().expect("legacy MKV");
+    let at = time::OffsetDateTime::UNIX_EPOCH;
+    let meta = store
+        .write_segment(&original, at, at)
+        .expect("seal legacy segment");
+    drop(store);
+
+    let (mut recorder, mut events) = open(&directory).await;
+    assert_eq!(segment_event(&mut events, 1).await, meta);
+    let source = drive::<DelayedEncoder>(&mut recorder);
+    recorder.start().await.expect("resume legacy recorder");
+    push_frame(&source, 640, 480, 0);
+    fence(&source).await;
+    drop(source);
+    let summary = recorder
+        .finish()
+        .await
+        .expect("merge legacy and resumed segments");
+    assert_eq!(summary.segment_count.get(), 2);
+    assert_eq!(
+        fs::read(recorder.store.video_path(1)).expect("old segment"),
+        original
+    );
+    let resumed = fs::read(recorder.store.video_path(2)).expect("resumed segment");
+    let file = MkvFile::parse(&resumed).expect("readable resumed MKV");
+    assert_eq!((file.width, file.height), (1280, 720));
+    assert_eq!(file.config, config);
 }
 
 #[tokio::test]
@@ -406,7 +516,7 @@ async fn records_synthetic_frames_across_rotation_with_the_native_encoder() {
     let source = drive::<NativeEncoder>(&mut recorder);
     recorder.start().await.expect("start");
     for index in 0..20 {
-        push_frame(&source, 319, 239, index * 100);
+        push_frame(&source, 960, 540, index * 100);
     }
     fence(&source).await;
     drop(source);
@@ -417,7 +527,7 @@ async fn records_synthetic_frames_across_rotation_with_the_native_encoder() {
         segment_event(&mut events, index).await;
         let bytes = fs::read(recorder.store.video_path(index)).expect("published MKV");
         let file = MkvFile::parse(&bytes).expect("readable MKV");
-        assert_eq!((file.width, file.height), (320, 240));
+        assert_eq!((file.width, file.height), (640, 360));
         assert_eq!(file.samples.len(), 10);
         assert!(file.samples[0].is_idr().expect("IDR"));
     }
