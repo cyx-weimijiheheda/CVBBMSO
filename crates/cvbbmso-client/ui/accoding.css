@@ -1,0 +1,93 @@
+:root {
+  color-scheme: light dark;
+  font: 13px system-ui, sans-serif;
+  color: light-dark(#182f43, #f2f6fa);
+  background: light-dark(#eef2f5, #13222d);
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+}
+
+nav {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  block-size: 100vh;
+  padding-inline: 8px;
+  border-bottom: 1px solid light-dark(#c4d0da, #385064);
+}
+
+button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 34px;
+  block-size: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+button:enabled:hover {
+  background: light-dark(#dce7ee, #253d4e);
+}
+
+button:enabled:active {
+  background: light-dark(#cbdce8, #36546a);
+}
+
+button:disabled {
+  opacity: 0.55;
+}
+
+button:focus-visible,
+input:focus-visible {
+  outline: 2px solid light-dark(#26678e, #a0d7f8);
+  outline-offset: 1px;
+}
+
+.icon {
+  inline-size: 22px;
+  block-size: 22px;
+}
+
+input {
+  box-sizing: border-box;
+  flex: 1;
+  min-inline-size: 0;
+  block-size: 32px;
+  margin-inline-start: 4px;
+  padding-inline: 12px;
+  border: 1px solid light-dark(#bccbd7, #526a7c);
+  border-radius: 999px;
+  background: light-dark(#fff, #1b303f);
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+}
+
+input::placeholder {
+  color: light-dark(#50677a, #b9cbd7);
+}
+
+input:focus {
+  text-overflow: clip;
+}
+
+[role="status"] {
+  max-inline-size: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: light-dark(#8d3528, #ffb7a9);
+}
+
+[role="status"]:empty {
+  position: absolute;
+}

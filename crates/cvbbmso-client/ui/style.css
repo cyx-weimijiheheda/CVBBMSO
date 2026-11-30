@@ -64,32 +64,6 @@ button:disabled {
   min-height: 2.5rem;
 }
 
-.accoding-toolbar {
-  display: block;
-}
-
-.accoding-toolbar nav {
-  box-sizing: border-box;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  min-height: 100vh;
-  padding: 0 0.75rem;
-  border-bottom: 1px solid light-dark(#c4d0da, #385064);
-  white-space: nowrap;
-}
-
-.accoding-toolbar button {
-  padding: 0.3rem 0.7rem;
-}
-
-.accoding-toolbar [role="status"] {
-  min-height: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 0.875rem;
-}
-
 .exam-panel {
   padding-top: 1rem;
   border-top: 1px solid light-dark(#c4d0da, #385064);

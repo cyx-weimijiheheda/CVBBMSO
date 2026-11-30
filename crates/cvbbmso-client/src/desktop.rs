@@ -162,6 +162,7 @@ fn builder() -> tauri::Builder<Wry> {
             admission::authorize_macos_egress,
             open_accoding,
             browser::navigate_accoding,
+            browser::accoding_address,
             inspect_session,
             list_exams,
             exam::open_exam,

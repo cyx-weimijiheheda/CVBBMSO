@@ -982,10 +982,19 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         .ok_or_else(|| io::Error::other("Accoding toolbar was not created"))?;
     wait_for_webview(
         &toolbar,
-        "document.querySelector('[data-navigation=back]')?.disabled === false",
+        r"(() => {
+            const controls = document.querySelectorAll('nav button, nav input');
+            return controls.length === 3
+                && controls[0].disabled === false
+                && [...controls].every(control => {
+                    const rect = control.getBoundingClientRect();
+                    return rect.top >= 0 && rect.bottom <= innerHeight;
+                });
+        })()",
         "Accoding toolbar ready",
     )
     .await?;
+    wait_for_toolbar_address(app, "/user/login").await?;
     toolbar.eval(
         "window.deniedStudentCommand = false; window.__TAURI__.core.invoke('inspect_session').catch(() => { window.deniedStudentCommand = true; });",
     )?;
@@ -1012,6 +1021,7 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         "first sign-in leading directly to submissions",
     )
     .await?;
+    wait_for_toolbar_address(app, "/submission/index").await?;
     click_navigation(&toolbar, "back").await?;
     wait_for_webview(
         oj,
@@ -1067,6 +1077,7 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         "same-document history entry",
     )
     .await?;
+    wait_for_toolbar_address(app, "/submission/index?spa=1").await?;
     #[cfg(windows)]
     {
         assert_eq!(
@@ -1117,11 +1128,28 @@ async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), E
         "previous SPA route",
     )
     .await?;
+    wait_for_toolbar_address(app, "/problems").await?;
     click_navigation(&toolbar, "back").await?;
     wait_for_webview(
         oj,
         "document.title === 'Fixture home'",
         "return to site home",
+    )
+    .await
+}
+
+async fn wait_for_toolbar_address(app: &AppHandle, path: &str) -> Result<(), Error> {
+    let toolbar = app
+        .get_webview(browser::TOOLBAR)
+        .ok_or_else(|| io::Error::other("Accoding toolbar was not created"))?;
+    let url = app.state::<Desktop>().login.join(path)?;
+    let expected = serde_json::to_string(url.as_str())?;
+    wait_for_webview(
+        &toolbar,
+        &format!(
+            "(() => {{ const address = document.querySelector('#accoding-address'); return address?.readOnly === true && address.value === {expected}; }})()"
+        ),
+        path,
     )
     .await
 }
@@ -1293,6 +1321,7 @@ async fn check_ipc(ui: &WebviewWindow, oj: &Webview) -> Result<(), Error> {
                 invoke("admission_status", { retry: true }),
                 invoke("authorize_macos_egress"),
                 invoke("navigate_accoding", { action: "reload" }),
+                invoke("accoding_address"),
                 invoke("inspect_session"),
                 invoke("list_exams"),
                 invoke("open_exam", { exam_id: "00000000-0000-0000-0000-000000000010" }),
@@ -1322,6 +1351,15 @@ async fn check_ipc(ui: &WebviewWindow, oj: &Webview) -> Result<(), Error> {
     )
     .await?;
 
+    ui.eval(
+        "window.__TAURI__.core.invoke('accoding_address').catch(() => { window.deniedAddressCommand = true; });",
+    )?;
+    wait_for(
+        ui,
+        "window.deniedAddressCommand",
+        "student window address denial",
+    )
+    .await?;
     ui.eval("document.querySelector('#inspect').click()")?;
     wait_for(
         ui,

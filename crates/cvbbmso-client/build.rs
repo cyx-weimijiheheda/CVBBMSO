@@ -8,6 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "authorize_macos_egress",
         "open_accoding",
         "navigate_accoding",
+        "accoding_address",
         "inspect_session",
         "list_exams",
         "open_exam",
