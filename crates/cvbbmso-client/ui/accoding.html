@@ -4,13 +4,18 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Accoding</title>
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="accoding.css">
     <script type="module" src="accoding.js"></script>
   </head>
-  <body class="accoding-toolbar">
+  <body>
     <nav aria-label="Accoding 页面导航">
-      <button type="button" data-navigation="back" disabled>返回</button>
-      <button type="button" data-navigation="reload" disabled>刷新</button>
+      <button type="button" data-navigation="back" aria-label="返回" title="返回" disabled>
+        <span class="icon icon-back" aria-hidden="true"></span>
+      </button>
+      <button type="button" data-navigation="reload" aria-label="刷新" title="刷新" disabled>
+        <span class="icon icon-reload" aria-hidden="true"></span>
+      </button>
+      <input id="accoding-address" type="text" aria-label="当前页面地址" placeholder="当前页面地址" readonly>
       <span role="status"></span>
     </nav>
   </body>

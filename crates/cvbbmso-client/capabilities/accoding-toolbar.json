@@ -1,6 +1,6 @@
 {
   "identifier": "accoding-toolbar",
-  "description": "Navigation from the trusted Accoding toolbar",
+  "description": "Navigation and address display in the trusted Accoding toolbar",
   "webviews": ["accoding-toolbar"],
-  "permissions": ["allow-navigate-accoding"]
+  "permissions": ["allow-navigate-accoding", "allow-accoding-address"]
 }

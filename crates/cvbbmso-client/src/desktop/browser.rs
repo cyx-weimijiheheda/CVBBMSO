@@ -16,6 +16,7 @@ pub(super) const TOOLBAR: &str = "accoding-toolbar";
 const TOOLBAR_PATH: &str = "accoding.html";
 const TOOLBAR_HEIGHT: f64 = 48.0;
 const BOOTSTRAP: &str = "about:blank";
+const TOOLBAR_ERROR: &str = "无法操作 Accoding 页面。";
 
 pub(super) fn open(app: &AppHandle, desktop: &Desktop) -> tauri::Result<()> {
     if let Some(browser) = app.get_webview(OJ) {
@@ -92,7 +93,10 @@ fn resize(window: &Window) {
     };
     let size = size.to_logical::<f64>(scale);
     if let Some(toolbar) = window.get_webview(TOOLBAR) {
-        let _ = toolbar.set_size(LogicalSize::new(size.width, TOOLBAR_HEIGHT));
+        let _ = toolbar.set_bounds(Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: LogicalSize::new(size.width, TOOLBAR_HEIGHT).into(),
+        });
     }
     if let Some(browser) = window.get_webview(OJ) {
         let _ = browser.set_bounds(Rect {
@@ -180,32 +184,50 @@ pub(super) fn navigate_accoding(
     webview: Webview,
     action: Navigation,
 ) -> Result<(), &'static str> {
-    const ERROR: &str = "无法操作 Accoding 页面。";
-    if webview.label() != TOOLBAR || webview.window().label() != OJ_WINDOW {
-        return Err(ERROR);
-    }
-    if !app.state::<Preflight>().is_admitted() {
-        return Err(PREFLIGHT_BLOCKED);
-    }
-    app.state::<admission::Admission>().require_ready()?;
-    let browser = app.get_webview(OJ).ok_or(ERROR)?;
+    require_toolbar(&app, &webview)?;
+    let browser = app.get_webview(OJ).ok_or(TOOLBAR_ERROR)?;
     let login = app.state::<Desktop>().login.clone();
-    let origin = serde_json::to_string(&login.origin().ascii_serialization()).map_err(|_| ERROR)?;
+    let origin =
+        serde_json::to_string(&login.origin().ascii_serialization()).map_err(|_| TOOLBAR_ERROR)?;
     match action {
         #[cfg(windows)]
         Navigation::Back => {
-            let login_path = serde_json::to_string(login.path()).map_err(|_| ERROR)?;
+            let login_path = serde_json::to_string(login.path()).map_err(|_| TOOLBAR_ERROR)?;
             let script = include_str!("browser-navigation.js");
             browser
                 .eval(format!("{script}({origin}, {login_path})"))
-                .map_err(|_| ERROR)
+                .map_err(|_| TOOLBAR_ERROR)
         }
         #[cfg(target_os = "macos")]
-        Navigation::Back => super::platform::go_back(&browser, login).map_err(|_| ERROR),
+        Navigation::Back => super::platform::go_back(&browser, login).map_err(|_| TOOLBAR_ERROR),
         Navigation::Reload => browser
             .eval(format!(
                 "if (window.location.origin === {origin}) window.location.reload()"
             ))
-            .map_err(|_| ERROR),
+            .map_err(|_| TOOLBAR_ERROR),
     }
+}
+
+#[tauri::command]
+pub(super) fn accoding_address(
+    app: AppHandle,
+    webview: Webview,
+) -> Result<Option<String>, &'static str> {
+    require_toolbar(&app, &webview)?;
+    let origin = app.state::<Desktop>().login.origin();
+    Ok(app
+        .get_webview(OJ)
+        .and_then(|browser| browser.url().ok())
+        .filter(|url| permits(&origin, url))
+        .map(String::from))
+}
+
+fn require_toolbar(app: &AppHandle, webview: &Webview) -> Result<(), &'static str> {
+    if webview.label() != TOOLBAR || webview.window().label() != OJ_WINDOW {
+        return Err(TOOLBAR_ERROR);
+    }
+    if !app.state::<Preflight>().is_admitted() {
+        return Err(PREFLIGHT_BLOCKED);
+    }
+    app.state::<admission::Admission>().require_ready()
 }

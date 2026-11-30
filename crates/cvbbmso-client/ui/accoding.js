@@ -1,5 +1,20 @@
 const { invoke } = window.__TAURI__.core;
 const status = document.querySelector('[role="status"]');
+const address = document.querySelector('#accoding-address');
+let readingAddress = false;
+
+async function refreshAddress() {
+  if (document.hidden || readingAddress) return;
+  readingAddress = true;
+  try {
+    const current = (await invoke('accoding_address')) ?? '';
+    if (address.value !== current) address.value = current;
+  } catch {
+    address.value = '';
+  } finally {
+    readingAddress = false;
+  }
+}
 
 for (const button of document.querySelectorAll('[data-navigation]')) {
   button.addEventListener('click', async () => {
@@ -15,3 +30,7 @@ for (const button of document.querySelectorAll('[data-navigation]')) {
   });
   button.disabled = false;
 }
+
+void refreshAddress();
+setInterval(refreshAddress, 500);
+document.addEventListener('visibilitychange', refreshAddress);

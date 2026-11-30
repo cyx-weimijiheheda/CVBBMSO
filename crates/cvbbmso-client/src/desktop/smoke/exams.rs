@@ -28,7 +28,7 @@ use super::{
     AppHandle, DEADLINE, EXAM_TITLE, Emitter, Error, EventTarget, ExamPhase, HeaderMap,
     OffsetDateTime, Response, Router, SocketAddr, StatusCode, UI, Url, Uuid, Webview,
     WebviewWindow, check_ipc, evaluate, exam_list, expect_denial, get, io, mpsc, oneshot,
-    open_fixture_browser, timeout, tls, wait_for, wait_for_webview,
+    open_fixture_browser, timeout, tls, wait_for, wait_for_toolbar_address, wait_for_webview,
 };
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
@@ -524,6 +524,7 @@ async fn recover_exam(
         "the temporarily empty native cookie store",
     )
     .await?;
+    wait_for_toolbar_address(ui.app_handle(), "/relogin/empty").await?;
     // The next retry is four seconds later, so the sampler sees the empty
     // store before the runtime attempts the original credential again.
     timeout(DEADLINE, fixture.auth.stale_handshake.notified()).await?;
@@ -537,6 +538,7 @@ async fn recover_exam(
         "previous-fixture-contents",
         "re-login retained history from the previous contents"
     );
+    wait_for_toolbar_address(ui.app_handle(), "/user/login").await?;
     oj.eval("location.assign('/relogin/same')")?;
     wait_for(ui, "window.examEvents.some(view => !view.connected && view.last_error_code === 'INTERNAL_ERROR')", "the monitor's temporary rejection of the renewed cookie").await?;
     assert_eq!(fixture.auth.renewed_checks.load(Ordering::Relaxed), 1);
