@@ -1,6 +1,6 @@
 //! Regressions for parsed origins and identity cookie scope.
 
-#[path = "../src/desktop/macos/cookie_scope.rs"]
+#[path = "../src/desktop/cookie_scope.rs"]
 mod cookie_scope;
 #[path = "../src/policy.rs"]
 mod policy;

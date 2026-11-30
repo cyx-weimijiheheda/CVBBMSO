@@ -76,6 +76,7 @@ const admissionErrors = new Map([
   ["guard_lost", "考试网络限制异常失效，客户端已结束当前考试会话。请联系监考老师后再重新启动客户端。"],
   ["screen_permission", "尚未获得录屏权限。请前往「系统设置 → 隐私与安全性 → 录屏与系统录音」打开 CVBBMSO 开关，再点击「重试考试环境检查」。"],
   ["screen_restart_required", "录屏权限已开启，需要重启客户端生效。请先退出客户端，再从「应用程序」重新打开 CVBBMSO。"],
+  ["linux_screen_unavailable", "无法录制考试屏幕，请检查桌面环境与录屏权限后重试。"],
 ]);
 const runtimeNetworkErrors = new Map([
   ["proxy_configured", "检测到系统代理已开启，请立即关闭系统代理及代理软件。"],

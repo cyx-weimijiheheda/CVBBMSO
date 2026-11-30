@@ -19,6 +19,19 @@ uuid.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+openh264.workspace = true
+x11rb.workspace = true
+libc.workspace = true
+pipewire.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-plasma.workspace = true
+wayland-protocols-wlr.workspace = true
+zbus.workspace = true
+futures-util.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "std",

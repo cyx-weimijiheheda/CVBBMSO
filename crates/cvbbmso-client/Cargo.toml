@@ -13,7 +13,7 @@ harness = false
 [lints]
 workspace = true
 
-[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 cvbbmso-accoding.workspace = true
 cvbbmso-exam.workspace = true
 cvbbmso-network.workspace = true
@@ -41,7 +41,13 @@ webview2-com.workspace = true
 windows-core.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
-[target.'cfg(any(target_os = "macos", windows))'.build-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+gtk.workspace = true
+webkit2gtk.workspace = true
+time.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.build-dependencies]
 tauri-build.workspace = true
 
 [dev-dependencies]

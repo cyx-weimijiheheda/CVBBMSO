@@ -1,0 +1,41 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "rpm"],
+    "shortDescription": "Accoding examination client",
+    "linux": {
+      "deb": {
+        "depends": ["libgtk-3-0t64", "libwebkit2gtk-4.1-0", "libpipewire-0.3-0t64", "libstdc++6", "libglib2.0-bin", "gsettings-desktop-schemas", "pkexec", "polkitd", "nftables", "systemd", "iproute2", "util-linux"],
+        "desktopTemplate": "../../deploy/linux/cvbbmso.desktop",
+        "preInstallScript": "../../target/linux-package/pre-install.sh",
+        "postInstallScript": "../../target/linux-package/post-install.sh",
+        "preRemoveScript": "../../target/linux-package/pre-remove.sh",
+        "postRemoveScript": "../../target/linux-package/post-remove.sh",
+        "files": {
+          "/usr/libexec/cvbbmso-egress": "../../target/linux-package/payload/usr/libexec/cvbbmso-egress",
+          "/usr/share/polkit-1/actions/edu.buaa.accoding.cvbbmso.egress.policy": "../../deploy/linux/edu.buaa.accoding.cvbbmso.egress.policy",
+          "/usr/lib/systemd/system/cvbbmso-egress-recover.service": "../../deploy/linux/cvbbmso-egress-recover.service",
+          "/usr/lib/systemd/system/cvbbmso-egress-recover.timer": "../../deploy/linux/cvbbmso-egress-recover.timer",
+          "/usr/share/cvbbmso/install-origin": "../../target/linux-package/deb-origin",
+          "/usr/share/doc/cvbbmso/THIRD_PARTY_NOTICES.txt": "../../target/linux-package/payload/usr/share/doc/cvbbmso/THIRD_PARTY_NOTICES.txt"
+        }
+      },
+      "rpm": {
+        "depends": ["gtk3", "webkit2gtk4.1", "pipewire-libs", "libstdc++", "glib2", "gsettings-desktop-schemas", "polkit", "nftables", "systemd", "iproute", "util-linux"],
+        "desktopTemplate": "../../deploy/linux/cvbbmso.desktop",
+        "preInstallScript": "../../target/linux-package/pre-install.sh",
+        "postInstallScript": "../../target/linux-package/post-install.sh",
+        "preRemoveScript": "../../target/linux-package/pre-remove.sh",
+        "postRemoveScript": "../../target/linux-package/post-remove.sh",
+        "files": {
+          "/usr/libexec/cvbbmso-egress": "../../target/linux-package/payload/usr/libexec/cvbbmso-egress",
+          "/usr/share/polkit-1/actions/edu.buaa.accoding.cvbbmso.egress.policy": "../../deploy/linux/edu.buaa.accoding.cvbbmso.egress.policy",
+          "/usr/lib/systemd/system/cvbbmso-egress-recover.service": "../../deploy/linux/cvbbmso-egress-recover.service",
+          "/usr/lib/systemd/system/cvbbmso-egress-recover.timer": "../../deploy/linux/cvbbmso-egress-recover.timer",
+          "/usr/share/cvbbmso/install-origin": "../../target/linux-package/rpm-origin",
+          "/usr/share/doc/cvbbmso/THIRD_PARTY_NOTICES.txt": "../../target/linux-package/payload/usr/share/doc/cvbbmso/THIRD_PARTY_NOTICES.txt"
+        }
+      }
+    }
+  }
+}

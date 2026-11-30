@@ -30,7 +30,7 @@ pub struct ExamListResponse {
 pub enum ExamPhase { Scheduled, Running, Ended }
 
 #[serde(rename_all = "snake_case")]
-pub enum Platform { Windows, Macos }
+pub enum Platform { Windows, Macos, Linux }
 
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionState { Ready, Recording, Finalizing, Finished }

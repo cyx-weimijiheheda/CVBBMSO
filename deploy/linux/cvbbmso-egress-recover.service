@@ -1,0 +1,8 @@
+[Unit]
+Description=Recover expired CVBBMSO network restrictions
+ConditionPathIsExecutable=/usr/libexec/cvbbmso-egress
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/cvbbmso-egress recover
+TimeoutStartSec=30

@@ -1,5 +1,7 @@
 # cvbbmso-recorder — 屏幕录制与录像摘要
 
+Linux 扩展契约见 [Linux 客户端契约](../linux.md)。Linux 采用 OpenH264 软件编码，X11 使用 XRandR 与 MIT-SHM；Wayland 后端、客户端集成及各桌面的实际支持状态按 Linux 验收记录确认。
+
 本 crate 管理 Windows/macOS 主显示器录屏、分片落盘、异常恢复、合并和 SHA-256 计算。Windows 采用 Desktop Duplication，macOS 采用 ScreenCaptureKit；视频采用 H.264，分片封装为 MKV，最终产物为 MP4。录屏范围为主显示器，音频关闭，文件保留在本地。
 
 编码、容器和系统桥接均为私有实现；本文档定义公开接口、本地文件约定和故障行为。屏幕权限的探测与申请属于 [cvbbmso-client](cvbbmso-client.md)；权限在运行中被撤销时表现为采集故障。

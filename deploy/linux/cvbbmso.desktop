@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CVBBMSO
+Comment=Accoding examination client
+Exec=cvbbmso-client
+Icon=edu.buaa.accoding.cvbbmso
+Terminal=false
+Categories=Education;
+StartupWMClass=CVBBMSO
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1

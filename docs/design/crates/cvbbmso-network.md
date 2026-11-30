@@ -1,5 +1,7 @@
 # cvbbmso-network — 客户端网络预检与系统出站守卫
 
+Linux 扩展契约见 [Linux 客户端契约](../linux.md)。Linux 代理检查在普通用户上下文读取环境变量、GSettings 和 KDE KConfig；路由检查读取内核双栈路由和接口类型，覆盖策略表内的默认与拆分默认路由。Linux 完整网络守卫仍须按该文档单独验收。
+
 本 crate 提供 Windows/macOS 的启动网络预检和系统级出站守卫。预检检查系统代理和监考服务器可达性。守卫只放行 Accoding、监考服务器和必要的系统服务。客户端使用统一的 `NetworkReport` 和 `EgressGuard`，负责运行期校验、错误展示和考试准入。
 
 ## 公开 Rust API

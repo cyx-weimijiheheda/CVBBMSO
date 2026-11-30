@@ -31,8 +31,11 @@
 mod egress;
 mod endpoint;
 mod inspector;
+#[cfg(target_os = "linux")]
+mod linux;
 mod proxy;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[cfg_attr(target_os = "linux", path = "tunnel/linux.rs")]
 #[cfg_attr(windows, path = "tunnel/windows.rs")]
 #[cfg_attr(
     windows,
@@ -41,6 +44,20 @@ mod proxy;
 mod tunnel;
 
 pub use self::egress::{EgressGuard, EgressPolicy};
+
+/// Runs the installed Linux administrator helper, or recovers an expired session.
+///
+/// `Some(pid)` launches a session for the polkit caller's installed client;
+/// `None` performs recovery. This entry point requires root and a protected
+/// installation. It never launches the graphical application as root.
+///
+/// # Errors
+/// Returns a typed network error when authentication, filtering or recovery fails.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub async fn run_linux_helper(client_pid: Option<u32>) -> Result<(), NetworkError> {
+    self::egress::linux::run(client_pid).await
+}
 
 /// Entry point for the administrator-launched macOS helper and recovery jobs.
 #[cfg(target_os = "macos")]

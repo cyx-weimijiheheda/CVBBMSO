@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "cvbbmso-pf"
 path = "src/bin/cvbbmso-pf.rs"
 
+[[bin]]
+name = "cvbbmso-egress"
+path = "src/bin/cvbbmso-egress.rs"
+
 [dependencies]
 reqwest.workspace = true
 serde.workspace = true
@@ -28,6 +32,13 @@ libc.workspace = true
 system-configuration.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "signal", "sync"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+tempfile.workspace = true
+zbus.workspace = true
+clap = { workspace = true, features = ["derive", "std"] }
+tokio = { workspace = true, features = ["io-util", "process", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

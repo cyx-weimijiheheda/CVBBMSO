@@ -4,7 +4,7 @@ use tauri::{
     LogicalPosition, LogicalSize, Rect, WebviewBuilder, Window, webview::NewWindowResponse,
 };
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::platform;
 use super::{
     AppHandle, Desktop, Manager, OJ, OJ_WINDOW, PREFLIGHT_BLOCKED, Preflight, Url, Webview,
@@ -62,7 +62,7 @@ fn initialize(window: &Window, app: &AppHandle, desktop: &Desktop) -> tauri::Res
         LogicalPosition::new(0.0, TOOLBAR_HEIGHT),
         LogicalSize::new(size.width, (size.height - TOOLBAR_HEIGHT).max(0.0)),
     )?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     platform::lock_down(&browser)?;
     // The empty startup document may not emit a page-load event. Navigate
     // natively after the platform restrictions have been applied.
@@ -171,13 +171,17 @@ pub(super) fn is_home(url: &Url) -> bool {
     matches!(url.path(), "/" | "/index") && !routes_away_from_home
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Navigation {
     Back,
     Reload,
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri owns command arguments"
+)]
 #[tauri::command]
 pub(super) fn navigate_accoding(
     app: AppHandle,
@@ -190,7 +194,7 @@ pub(super) fn navigate_accoding(
     let origin =
         serde_json::to_string(&login.origin().ascii_serialization()).map_err(|_| TOOLBAR_ERROR)?;
     match action {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         Navigation::Back => {
             let login_path = serde_json::to_string(login.path()).map_err(|_| TOOLBAR_ERROR)?;
             let script = include_str!("browser-navigation.js");
@@ -208,6 +212,10 @@ pub(super) fn navigate_accoding(
     }
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri owns command arguments"
+)]
 #[tauri::command]
 pub(super) fn accoding_address(
     app: AppHandle,

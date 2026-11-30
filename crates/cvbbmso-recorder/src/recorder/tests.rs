@@ -84,7 +84,7 @@ fn seal_video_segments(candidate: &Path, count: u32) {
 async fn open_empty() -> (Recorder, Receiver<RecorderEvent>, TempDir) {
     let directory = TempDir::new().expect("temp dir");
     let candidate = candidate_dir(&directory, OJ_USER_ID);
-    let (recorder, events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy())
+    let (recorder, events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy(), None)
         .await
         .expect("open");
     (recorder, events, directory)
@@ -94,7 +94,7 @@ async fn open_with_segments(count: u32) -> (Recorder, Receiver<RecorderEvent>, T
     let directory = TempDir::new().expect("temp dir");
     let candidate = candidate_dir(&directory, OJ_USER_ID);
     seal_segments(&candidate, count);
-    let (recorder, events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy())
+    let (recorder, events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy(), None)
         .await
         .expect("open");
     (recorder, events, directory)
@@ -104,7 +104,7 @@ async fn open_with_video_segments(count: u32) -> (Recorder, Receiver<RecorderEve
     let directory = TempDir::new().expect("temp dir");
     let candidate = candidate_dir(&directory, OJ_USER_ID);
     seal_video_segments(&candidate, count);
-    let (recorder, events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy())
+    let (recorder, events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy(), None)
         .await
         .expect("open");
     (recorder, events, directory)
@@ -115,7 +115,7 @@ async fn open_rejects_a_directory_of_another_candidate() {
     let directory = TempDir::new().expect("temp dir");
     let candidate = candidate_dir(&directory, OJ_USER_ID + 1);
 
-    let result = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy()).await;
+    let result = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy(), None).await;
 
     assert!(matches!(result, Err(RecordingError::Io(_))));
 }
@@ -126,7 +126,7 @@ async fn open_reports_restored_segments_in_order() {
     let candidate = candidate_dir(&directory, OJ_USER_ID);
     seal_segments(&candidate, 2);
 
-    let (_recorder, mut events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy())
+    let (_recorder, mut events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy(), None)
         .await
         .expect("open");
 
@@ -331,7 +331,7 @@ async fn open_fails_when_sealed_metadata_cannot_be_read() {
     fs::rename(&metadata, &backup).expect("move metadata aside");
     fs::create_dir(&metadata).expect("block the metadata path");
 
-    let result = Recorder::open(exam_id(), OJ_USER_ID, candidate.clone(), policy()).await;
+    let result = Recorder::open(exam_id(), OJ_USER_ID, candidate.clone(), policy(), None).await;
 
     assert!(matches!(result, Err(RecordingError::Io(_))));
     assert!(
@@ -342,7 +342,7 @@ async fn open_fails_when_sealed_metadata_cannot_be_read() {
     fs::remove_dir(&metadata).expect("unblock the metadata path");
     fs::rename(&backup, &metadata).expect("restore metadata");
 
-    let (_recorder, mut events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy())
+    let (_recorder, mut events) = Recorder::open(exam_id(), OJ_USER_ID, candidate, policy(), None)
         .await
         .expect("open once the fault clears");
 

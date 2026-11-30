@@ -6,11 +6,15 @@ use super::policy::{Service, Transport};
 use super::resolver::Resolver;
 use crate::NetworkError;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(target_os = "linux")]
+use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
 #[cfg(windows)]
@@ -24,7 +28,7 @@ pub(crate) struct Services {
 
 impl Services {
     pub(crate) fn discover() -> Result<Self, NetworkError> {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             let mut services = platform::discover()?;
             services.rules.sort_unstable();
@@ -33,7 +37,7 @@ impl Services {
             services.time_hosts.dedup();
             Ok(services)
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         Err(NetworkError::Platform)
     }
 
@@ -58,14 +62,14 @@ impl Services {
         destinations
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn add(&mut self, address: IpAddr, port: u16, transport: Transport) {
         if is_unicast(address) && port != 0 {
             self.rules.push(Service::new(address, port, transport));
         }
     }
 
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     fn add_plain_dns(&mut self, address: IpAddr, port: u16) {
         for transport in [Transport::Tcp, Transport::Udp] {
             self.add(address, port, transport);

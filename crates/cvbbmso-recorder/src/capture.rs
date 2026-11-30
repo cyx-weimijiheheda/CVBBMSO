@@ -1,13 +1,13 @@
 //! Primary-display capture.
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 use std::{
     io,
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 use crate::RecordingError;
 
 mod sampling;
@@ -22,13 +22,19 @@ mod windows;
 #[cfg(target_os = "macos")]
 mod macos;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+
+#[cfg(target_os = "linux")]
+use linux::Desktop;
+
 #[cfg(windows)]
 use windows::Desktop;
 
 #[cfg(target_os = "macos")]
 use macos::Desktop;
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 use unsupported::Desktop;
 
 /// One captured frame in BGRA byte order, already in its viewing orientation.
@@ -38,13 +44,33 @@ pub(crate) struct Frame {
     pub(crate) pixels: Vec<u8>,
 }
 
+pub(crate) fn probe(source: &crate::CaptureSource) -> Result<(), crate::RecordingError> {
+    #[cfg(target_os = "linux")]
+    let mut desktop = Desktop::open(1, source)?;
+    #[cfg(not(target_os = "linux"))]
+    let mut desktop = {
+        let _ = source;
+        Desktop::open(1)?
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if desktop.next_frame(50)?.is_some() {
+            return Ok(());
+        }
+    }
+    Err(crate::RecordingError::Platform(Some(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "screen preflight received no image",
+    ))))
+}
+
 /// Newest captured image plus the reason capture stopped.
 ///
 /// Push-based backends deliver images from their own callback thread while the
 /// sampler pulls them. Keeping only the newest image means a slow consumer can
 /// never read a stale frame after a newer one was produced, and a still screen
 /// cannot strand the last change behind an unconsumed older image.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub(crate) struct FrameSlot {
     state: Mutex<SlotState>,
     ready: Condvar,
@@ -52,13 +78,13 @@ pub(crate) struct FrameSlot {
 
 /// Contents of a [`FrameSlot`].
 #[derive(Default)]
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 struct SlotState {
     frame: Option<Frame>,
     stopped: Option<String>,
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 impl FrameSlot {
     /// Creates an empty slot.
     pub(crate) fn new() -> Self {
@@ -127,7 +153,7 @@ impl FrameSlot {
 
 /// Rotation the desktop applies to the captured surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) enum Rotation {
     /// The surface already matches the viewing orientation.
     None,
@@ -140,7 +166,7 @@ pub(crate) enum Rotation {
     Clockwise270,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 impl Rotation {
     /// Returns whether the rotation swaps the image axes.
     const fn swaps_axes(self) -> bool {
@@ -152,7 +178,7 @@ impl Rotation {
 ///
 /// Returns an empty image when `pixels` does not describe `width * height` BGRA
 /// pixels.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) fn rotate(
     pixels: &[u8],
     width: u32,
@@ -192,7 +218,7 @@ pub(crate) fn rotate(
     (rotated, out_width, out_height)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod unsupported {
     use super::Frame;
     use crate::RecordingError;

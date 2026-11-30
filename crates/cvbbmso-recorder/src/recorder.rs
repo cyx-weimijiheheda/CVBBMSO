@@ -30,6 +30,7 @@ const EVENT_BUFFER: usize = 16;
 
 /// Recorder of one candidate in one exam.
 pub struct Recorder {
+    source: Option<crate::CaptureSource>,
     store: SegmentStore,
     policy: RecordingPolicy,
     events: Arc<Events>,
@@ -93,6 +94,7 @@ impl Recorder {
         oj_user_id: i64,
         candidate_dir: PathBuf,
         policy: RecordingPolicy,
+        source: Option<crate::CaptureSource>,
     ) -> Result<(Self, Receiver<RecorderEvent>), RecordingError> {
         require_candidate_dir(&candidate_dir, exam_id, oj_user_id)?;
         let policy = RecordingPolicy::new(policy.segment_duration_secs, policy.fps)
@@ -106,6 +108,7 @@ impl Recorder {
         let restored = store.segments();
         let (events, receiver) = mpsc::channel(restored.len() + EVENT_BUFFER);
         let recorder = Self {
+            source,
             store,
             policy,
             events: Events::new(events),
@@ -152,6 +155,7 @@ impl Recorder {
         let stop_worker = Arc::clone(&stop);
         let (ready, startup) = oneshot::channel();
         let job = Job {
+            source: self.source.clone(),
             store: self.store.clone(),
             policy: self.policy,
             events: Arc::clone(&self.events),

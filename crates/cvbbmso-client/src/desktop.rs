@@ -2,6 +2,8 @@ use std::{io, path::PathBuf, sync::Mutex};
 
 mod admission;
 mod browser;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod cookie_scope;
 mod exam;
 #[cfg(test)]
 mod smoke;
@@ -26,6 +28,7 @@ use crate::{
 
 #[cfg_attr(target_os = "macos", path = "desktop/macos.rs")]
 #[cfg_attr(windows, path = "desktop/windows.rs")]
+#[cfg_attr(target_os = "linux", path = "desktop/linux.rs")]
 mod platform;
 
 const UI: &str = "student";
@@ -124,7 +127,7 @@ pub fn run() -> tauri::Result<()> {
     }
     #[cfg(not(test))]
     {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if platform::is_root() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
