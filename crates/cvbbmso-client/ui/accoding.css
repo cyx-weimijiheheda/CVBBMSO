@@ -53,46 +53,8 @@ input:focus-visible {
 }
 
 .icon {
-  position: relative;
-  inline-size: 18px;
-  block-size: 18px;
-}
-
-.icon::before,
-.icon::after {
-  box-sizing: border-box;
-  position: absolute;
-  content: "";
-}
-
-.icon-back::before {
-  inset: 8px 2px auto 2px;
-  border-top: 2px solid;
-}
-
-.icon-back::after {
-  inset: 5px auto auto 2px;
-  inline-size: 8px;
-  block-size: 8px;
-  border: solid;
-  border-width: 0 0 2px 2px;
-  transform: rotate(45deg);
-}
-
-.icon-reload::before {
-  inset: 2px;
-  border: 2px solid;
-  border-right-color: transparent;
-  border-radius: 50%;
-  transform: rotate(-35deg);
-}
-
-.icon-reload::after {
-  inset: 1px 1px auto auto;
-  inline-size: 6px;
-  block-size: 6px;
-  border: solid;
-  border-width: 0 2px 2px 0;
+  inline-size: 22px;
+  block-size: 22px;
 }
 
 input {
