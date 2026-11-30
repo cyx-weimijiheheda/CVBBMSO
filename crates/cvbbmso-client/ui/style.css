@@ -214,3 +214,8 @@ button:disabled {
   font-size: 0.85rem;
   color: light-dark(#526879, #b5c7d5);
 }
+
+#vm-diagnostic {
+  font-size: 0.875rem;
+  color: light-dark(#526879, #b5c7d5);
+}

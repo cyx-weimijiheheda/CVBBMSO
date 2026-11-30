@@ -100,50 +100,82 @@ impl Failure {
     fn message(self) -> &'static str {
         match self {
             #[cfg(windows)]
-            Self::ElevationRequired => "请以管理员身份启动客户端。",
+            Self::ElevationRequired => {
+                "请以管理员身份启动客户端：请先关闭本窗口，用本人 Windows 账号在开始菜单右键 CVBBMSO，选择「以管理员身份运行」。"
+            }
             #[cfg(target_os = "macos")]
-            Self::MacosUnsupported => "CVBBMSO 需要 macOS 14 或更新版本，请联系考试管理员。",
+            Self::MacosUnsupported => {
+                "当前 macOS 版本过低，监考客户端需要 macOS 14 及以上版本。请升级系统或更换设备，如有疑问请联系监考老师。"
+            }
             #[cfg(target_os = "macos")]
             Self::MacosUntrustedInstallation => {
-                "请将监考方提供的 CVBBMSO.app 拖入「应用程序」，再从那里打开。"
+                "请将 CVBBMSO.app 拖入「应用程序」，推出磁盘映像（DMG）后，再从访达的「应用程序」中打开（切勿在 DMG 内直接打开）。"
             }
             #[cfg(target_os = "macos")]
             Self::MacosServiceUnavailable => {
-                "未能连接考试网络守卫。请退出客户端，再从「应用程序」重新打开 CVBBMSO。"
+                "未能连接考试网络限制服务。请先退出客户端，再从「应用程序」重新打开 CVBBMSO。"
             }
             #[cfg(target_os = "macos")]
             Self::MacosNetworkRestartRequired => {
-                "网络预检未通过。请检查网络连接和代理设置，退出客户端后从「应用程序」重新打开 CVBBMSO。"
+                "网络检查未通过。请确认网络通畅并彻底关闭系统代理、VPN 及代理软件的 TUN 模式，退出客户端后再从「应用程序」重新打开 CVBBMSO。"
             }
             #[cfg(target_os = "macos")]
-            Self::MacosAuthorizationRequired => "需要管理员授权才能部署考试网络守卫。",
+            Self::MacosAuthorizationRequired => {
+                "需要本机管理员授权以启用考试网络限制。请在弹出的系统窗口中输入本机管理员密码并点击「好」。"
+            }
             #[cfg(target_os = "macos")]
-            Self::MacosAuthorizationCancelled => "管理员授权已取消，可以重试。",
+            Self::MacosAuthorizationCancelled => {
+                "管理员授权已取消。请点击「重试管理员授权」并输入本机管理员密码确认。"
+            }
             #[cfg(target_os = "macos")]
             Self::MacosAuthorizationFailed => {
-                "无法部署或启动考试网络守卫，请重试或联系监考管理员。"
+                "管理员授权或考试网络限制启动失败。请点击「重试管理员授权」再试一次；若仍失败，请联系监考老师。"
             }
             #[cfg(target_os = "macos")]
             Self::MacosUnsupportedPfConfiguration => {
-                "当前 PF 配置无法启用考试网络限制，请联系考试管理员后重试。"
+                "当前系统防火墙（PF）配置存在冲突，无法启用考试网络限制。请关闭第三方防火墙后重试，或联系监考老师处理。"
             }
             #[cfg(target_os = "macos")]
-            Self::MacosBusy => "另一个客户端或守卫会话仍在运行，请关闭后重试。",
-            Self::MonitorUnconfigured => "未配置监考服务地址，请联系考试管理员。",
-            Self::InspectionFailed => "无法完成网络预检，请重试。",
-            Self::ProxyConfigured => "检测到系统代理，请关闭代理后重试。",
-            Self::ProxyUnknown => "无法确认系统代理状态，请联系考试管理员。",
-            Self::TunnelConfigured => "检测到系统流量经 TUN 或 VPN 路由，请关闭后重试。",
-            Self::TunnelUnknown => "无法确认 TUN 或 VPN 路由状态，请联系考试管理员。",
-            Self::NetworkCheckTimeout => "网络环境检查超时，请保持客户端运行。",
-            Self::MonitorUnreachable => "无法连接监考服务，请检查网络后重试。",
-            Self::GuardInstallFailed => "无法启用出站网络守卫，请联系考试管理员。",
-            Self::GuardLost => "出站网络守卫校验失败，请联系监考人员后重新启动客户端。",
+            Self::MacosBusy => {
+                "检测到已有另一个监考客户端正在运行（或尚未完全退出）。请先将其完全关闭，等待几秒后重试。"
+            }
+            Self::MonitorUnconfigured => {
+                "当前客户端未配置监考服务地址，无法参加考试。请联系监考老师获取正确的安装包。"
+            }
+            Self::InspectionFailed => {
+                "网络检查未能完成，请检查网络连接后点击「重试考试环境检查」。"
+            }
+            Self::ProxyConfigured => {
+                "检测到系统代理已开启。请彻底关闭系统代理及代理软件后，点击「重试考试环境检查」。"
+            }
+            Self::ProxyUnknown => {
+                "无法读取系统代理设置，请点击「重试考试环境检查」；若仍失败，请联系监考老师。"
+            }
+            Self::TunnelConfigured => {
+                "检测到 VPN 或代理软件的 TUN 模式正在运行。请彻底关闭所有代理与 VPN 后，点击「重试考试环境检查」。"
+            }
+            Self::TunnelUnknown => {
+                "无法检测 VPN 或代理软件状态，请点击「重试考试环境检查」；若仍失败，请联系监考老师。"
+            }
+            Self::NetworkCheckTimeout => {
+                "网络环境检查响应超时，客户端正在自动重试，请保持客户端运行。"
+            }
+            Self::MonitorUnreachable => {
+                "无法连接监考服务器。请检查网络连接（并确认已关闭代理与 VPN）后，点击「重试考试环境检查」。"
+            }
+            Self::GuardInstallFailed => {
+                "无法启用考试网络限制（可能被安全软件或防火墙拦截）。请点击「重试考试环境检查」，若仍失败请联系监考老师。"
+            }
+            Self::GuardLost => {
+                "考试网络限制异常失效，客户端已结束当前考试会话。请联系监考老师后再重新启动客户端。"
+            }
             #[cfg(target_os = "macos")]
-            Self::ScreenPermission => "请在系统设置中允许客户端录制屏幕，再重试。",
+            Self::ScreenPermission => {
+                "尚未获得录屏权限。请前往「系统设置 → 隐私与安全性 → 录屏与系统录音」打开 CVBBMSO 开关，再点击「重试考试环境检查」。"
+            }
             #[cfg(target_os = "macos")]
             Self::ScreenRestartRequired => {
-                "屏幕录制权限已设置。请退出客户端，再从「应用程序」重新打开 CVBBMSO。"
+                "录屏权限已开启，需要重启客户端生效。请先退出客户端，再从「应用程序」重新打开 CVBBMSO。"
             }
         }
     }
@@ -173,7 +205,7 @@ impl Status {
         match self {
             Self::Ready => Ok(()),
             Self::Blocked(reason) | Self::Restricted(reason) => Err(reason.message()),
-            _ => Err("考试环境检查尚未完成。"),
+            _ => Err("正在进行考试环境检查，请等待检查通过后再操作。"),
         }
     }
 }

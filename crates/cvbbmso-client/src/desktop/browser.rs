@@ -16,7 +16,7 @@ pub(super) const TOOLBAR: &str = "accoding-toolbar";
 const TOOLBAR_PATH: &str = "accoding.html";
 const TOOLBAR_HEIGHT: f64 = 48.0;
 const BOOTSTRAP: &str = "about:blank";
-const TOOLBAR_ERROR: &str = "无法操作 Accoding 页面。";
+const TOOLBAR_ERROR: &str = "当前页面暂无法执行该操作，请稍后再试。";
 
 pub(super) fn open(app: &AppHandle, desktop: &Desktop) -> tauri::Result<()> {
     if let Some(browser) = app.get_webview(OJ) {

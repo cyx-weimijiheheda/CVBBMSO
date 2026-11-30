@@ -248,11 +248,11 @@ async fn vm_preflight(app: AppHandle, retry: bool) -> Verdict {
     app.state::<Preflight>().verdict().await
 }
 
-const PREFLIGHT_BLOCKED: &str = "设备检查通过后才能继续。";
+const PREFLIGHT_BLOCKED: &str = "请先等待设备检查通过后再继续操作。";
 
 #[tauri::command]
 async fn open_accoding(app: AppHandle) -> Result<(), &'static str> {
-    const ERROR: &str = "无法打开 Accoding 窗口。";
+    const ERROR: &str = "无法打开 Accoding 窗口，请稍后重试；若持续失败，请重启客户端。";
     if !app.state::<Preflight>().is_admitted() {
         return Err(PREFLIGHT_BLOCKED);
     }
@@ -303,12 +303,22 @@ async fn inspect_session(app: AppHandle) -> Result<(), &'static str> {
         Err(ReadSessionError::Invalid(AccodingError::MissingSession)) => {
             SessionObservation::CookieMissing
         }
-        Err(ReadSessionError::BrowserClosed) => return Err("请先打开 Accoding 窗口。"),
-        Err(ReadSessionError::Invalid(_)) => return Err("Accoding 返回了无效的会话。"),
-        Err(ReadSessionError::Native) => return Err("无法读取 Accoding 会话。"),
+        Err(ReadSessionError::BrowserClosed) => {
+            return Err(
+                "尚未打开 Accoding 窗口。请先点击「打开 Accoding」并登录账号，再点击「检查会话」。",
+            );
+        }
+        Err(ReadSessionError::Invalid(_)) => {
+            return Err("登录状态异常，请在 Accoding 窗口退出后重新登录，再点击「检查会话」。");
+        }
+        Err(ReadSessionError::Native) => {
+            return Err(
+                "暂时无法读取 Accoding 登录状态，请重试；若仍失败，请在 Accoding 窗口重新登录。",
+            );
+        }
     };
     app.emit_to(EventTarget::webview(UI), SESSION_EVENT, observation)
-        .map_err(|_| "无法更新会话状态。")
+        .map_err(|_| "无法刷新登录状态显示，请重试。")
 }
 
 #[derive(Serialize)]

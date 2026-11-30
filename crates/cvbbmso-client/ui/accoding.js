@@ -23,7 +23,7 @@ for (const button of document.querySelectorAll('[data-navigation]')) {
     try {
       await invoke('navigate_accoding', { action: button.dataset.navigation });
     } catch (error) {
-      status.textContent = typeof error === 'string' ? error : '无法操作 Accoding 页面。';
+      status.textContent = typeof error === 'string' ? error : '当前页面暂无法执行该操作，请稍后再试。';
     } finally {
       button.disabled = false;
     }

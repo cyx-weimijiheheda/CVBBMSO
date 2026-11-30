@@ -260,7 +260,7 @@ async fn check_admission_retry(ui: &WebviewWindow, admission: &FakeAdmission) ->
     ui.eval("document.querySelector('#admission-retry').click()")?;
     #[cfg(target_os = "macos")]
     {
-        wait_for(ui, "!document.querySelector('#admission-retry').hidden && document.querySelector('#admission-status').textContent.includes('PF 配置')", "PF configuration denial").await?;
+        wait_for(ui, "!document.querySelector('#admission-retry').hidden && document.querySelector('#admission-status').textContent.includes('防火墙（PF）配置')", "PF configuration denial").await?;
         assert_eq!(admission.installs(), 0);
         check_environment_gate(ui).await?;
         admission.enable_pf();
@@ -285,7 +285,7 @@ async fn check_admission_retry(ui: &WebviewWindow, admission: &FakeAdmission) ->
 
     #[cfg(target_os = "macos")]
     {
-        wait_for(ui, "!document.querySelector('#admission-retry').hidden && document.querySelector('#admission-status').textContent.includes('录制屏幕')", "screen permission denial with an attached guard").await?;
+        wait_for(ui, "!document.querySelector('#admission-retry').hidden && document.querySelector('#admission-status').textContent.includes('录屏权限')", "screen permission denial with an attached guard").await?;
         check_environment_gate(ui).await?;
         ui.eval("document.querySelector('#admission-retry').click()")?;
     }
@@ -330,7 +330,7 @@ async fn check_runtime_network_timeout(
     ui: &WebviewWindow,
     admission: &FakeAdmission,
 ) -> Result<(), Error> {
-    let restricted = "document.querySelector('#admission-status').textContent.includes('网络环境检查超时') && document.querySelector('#admitted-controls').hidden";
+    let restricted = "document.querySelector('#admission-status').textContent.includes('网络环境检查响应超时') && document.querySelector('#admitted-controls').hidden";
     admission.pause_runtime_network();
     timeout(DEADLINE, admission.runtime_network_paused()).await?;
     wait_for(ui, restricted, "network check timeout").await?;
@@ -456,7 +456,7 @@ async fn check_guard_loss(
     assert_eq!(admission.installs(), 1);
     assert_eq!(admission.shutdowns(), 0);
     admission.lose_guard();
-    wait_for(ui, "document.querySelector('#admission-status').textContent.includes('联系监考人员') && document.querySelector('#admitted-controls').hidden", "terminal guard loss").await?;
+    wait_for(ui, "document.querySelector('#admission-status').textContent.includes('联系监考老师') && document.querySelector('#admitted-controls').hidden", "terminal guard loss").await?;
     check_environment_gate(ui).await?;
     timeout(DEADLINE, peer).await??;
     ui.eval(r"
@@ -789,7 +789,7 @@ async fn check_close_confirmation(
     )?;
     wait_for(
         ui,
-        "!document.querySelector('#exit-error').hidden && document.querySelector('#exit-error').textContent === '无法退出客户端，请重试。' && !document.querySelector('#confirm-exit').disabled",
+        "!document.querySelector('#exit-error').hidden && document.querySelector('#exit-error').textContent === '退出操作未完成，请稍后重试。' && !document.querySelector('#confirm-exit').disabled",
         "exit failure remaining visible after refreshing status",
     )
     .await?;
@@ -849,15 +849,18 @@ async fn check_blocked_preflight(
 ) -> Result<(), Error> {
     let (message, description) = if detected {
         (
-            "检测到虚拟机。请在实体设备上运行客户端。",
+            "检测到虚拟机，监考客户端不支持虚拟机。请更换实体电脑运行。",
             "VM blocking screen",
         )
     } else {
-        ("无法完成设备检查，请重试。", "retryable preflight screen")
+        (
+            "设备检查未能完成，请点击「重试检查」。",
+            "retryable preflight screen",
+        )
     };
     let text = serde_json::to_string(message)?;
     wait_for(ui, &format!(
-        "document.querySelector('#vm-status').textContent === {text} && document.querySelector('#student-controls').hidden && document.querySelector('#vm-retry').hidden === {detected} && !document.querySelector('#vm-quit').hidden"
+        "document.querySelector('#vm-status').textContent === {text} && document.querySelector('#student-controls').hidden && document.querySelector('#vm-retry').hidden === {detected} && !document.querySelector('#vm-quit').hidden && ({detected} || (!document.querySelector('#vm-diagnostic').hidden && document.querySelector('#vm-diagnostic').textContent.includes('超时') && document.querySelector('#vm-diagnostic').textContent.includes('timed_out')))"
     ), description).await?;
     ui.eval(r"
         window.blockedCommands = 'pending';
@@ -869,7 +872,7 @@ async fn check_blocked_preflight(
             invoke('list_exams'),
             invoke('open_exam', { exam_id: '00000000-0000-0000-0000-000000000010' }),
           ]);
-          const denied = ['设备检查通过后才能继续。', '设备检查通过后才能继续。', 'preflight_blocked', 'preflight_blocked'];
+          const denied = ['请先等待设备检查通过后再继续操作。', '请先等待设备检查通过后再继续操作。', 'preflight_blocked', 'preflight_blocked'];
           window.blockedCommands = results.every(
             (result, index) => result.status === 'rejected' && result.reason === denied[index]
           ) ? 'rejected' : 'unexpected';
@@ -1235,9 +1238,18 @@ async fn check_exam_refresh(ui: &WebviewWindow, oj: &Webview, base: &Url) -> Res
     let enrolled = "已加载 1 场考试。";
     refresh_exams(ui, enrolled, Some(EXAM_TITLE)).await?;
     for (route, status) in [
-        ("expired", "请在 Accoding 窗口登录或重新登录，再刷新列表。"),
-        ("unavailable", "监考服务暂时无法核验身份，请稍后重试。"),
-        ("oversized", "监考服务返回了异常响应，请稍后重试。"),
+        (
+            "expired",
+            "尚未登录或登录已过期。请先在 Accoding 窗口登录账号，再点击「刷新列表」。",
+        ),
+        (
+            "unavailable",
+            "监考服务器暂时繁忙，无法核验登录身份，请稍等几秒后重试。",
+        ),
+        (
+            "oversized",
+            "监考服务器返回数据异常，请稍后重试；若持续出现，请联系监考老师。",
+        ),
     ] {
         oj.navigate(base.join(route)?)?;
         let path = serde_json::to_string(&format!("/{route}"))?;
