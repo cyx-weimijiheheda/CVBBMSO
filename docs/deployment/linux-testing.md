@@ -10,6 +10,7 @@
 - `cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
 - `cargo test --workspace --all-features` 通过，共 378 项测试。
 - Linux 构建、签名及安装脚本通过 shell 语法检查，打包 Python 脚本通过语法解析。
+- x86_64 的 Release 主程序与 helper 已构建，RPM、DEB、二进制 tar.gz 已生成。RPM 已检查架构、依赖、文件权限、桌面入口、安装脚本及摘要；尚未安装或启动验收。
 
 构建期监考 Origin 使用 `https://cvbbmso.muzermat.online/`。测试未修改开发宿主的防火墙、路由或代理，未部署在线服务端。单元测试和编译通过不代表真实桌面采集或网络隔离已经验收。
 
@@ -17,7 +18,7 @@
 
 - GNOME、Plasma、Sway、Hyprland、niri 及 X11 的真实采集验收，包括多屏、缩放、旋转、断流和恢复。
 - 独立网络命名空间中的 nftables 隔离、helper 身份校验、崩溃及租约恢复验证。
-- x86_64 与 aarch64 的 RPM、DEB、二进制 tar.gz 实际构建，以及安装、升级、卸载和依赖检查。
+- aarch64 的 RPM、DEB、二进制 tar.gz 实际构建，以及两架构的安装、升级、卸载和运行依赖验收。
 - 使用测试密钥验证签名流程；正式发布密钥尚未接入。
 
 不修改 CI。Linux 客户端使用新增的 `hello.platform = linux`，正式使用前需要同步部署支持该值的服务端。

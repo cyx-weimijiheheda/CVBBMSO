@@ -12,6 +12,7 @@
         "preRemoveScript": "../../target/linux-package/pre-remove.sh",
         "postRemoveScript": "../../target/linux-package/post-remove.sh",
         "files": {
+          "/usr/share/icons/hicolor/128x128/apps/edu.buaa.accoding.cvbbmso.png": "../../crates/cvbbmso-client/icons/icon.png",
           "/usr/libexec/cvbbmso-egress": "../../target/linux-package/payload/usr/libexec/cvbbmso-egress",
           "/usr/share/polkit-1/actions/edu.buaa.accoding.cvbbmso.egress.policy": "../../deploy/linux/edu.buaa.accoding.cvbbmso.egress.policy",
           "/usr/lib/systemd/system/cvbbmso-egress-recover.service": "../../deploy/linux/cvbbmso-egress-recover.service",
@@ -28,6 +29,7 @@
         "preRemoveScript": "../../target/linux-package/pre-remove.sh",
         "postRemoveScript": "../../target/linux-package/post-remove.sh",
         "files": {
+          "/usr/share/icons/hicolor/128x128/apps/edu.buaa.accoding.cvbbmso.png": "../../crates/cvbbmso-client/icons/icon.png",
           "/usr/libexec/cvbbmso-egress": "../../target/linux-package/payload/usr/libexec/cvbbmso-egress",
           "/usr/share/polkit-1/actions/edu.buaa.accoding.cvbbmso.egress.policy": "../../deploy/linux/edu.buaa.accoding.cvbbmso.egress.policy",
           "/usr/lib/systemd/system/cvbbmso-egress-recover.service": "../../deploy/linux/cvbbmso-egress-recover.service",
