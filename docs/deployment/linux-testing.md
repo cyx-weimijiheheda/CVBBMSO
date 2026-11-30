@@ -11,6 +11,7 @@
 - `cargo test --workspace --all-features` 通过，共 378 项测试。
 - Linux 构建、签名及安装脚本通过 shell 语法检查，打包 Python 脚本通过语法解析。
 - x86_64 的 Release 主程序与 helper 已构建，RPM、DEB、二进制 tar.gz 已生成。RPM 已检查架构、依赖、文件权限、桌面入口、安装脚本及摘要；尚未安装或启动验收。
+- Fedora KDE Wayland 本机采集探针已成功取得内置屏幕帧，不保存图像、不启动考试或网络守卫。修复了 KWin 广告协议版本 6、生成客户端仅支持版本 4 时错误绑定高版本而产生 `Malformed Wayland message` 的问题。此检查不代表持续录制、多屏和恢复验收完成。
 
 构建期监考 Origin 使用 `https://cvbbmso.muzermat.online/`。测试未修改开发宿主的防火墙、路由或代理，未部署在线服务端。单元测试和编译通过不代表真实桌面采集或网络隔离已经验收。
 

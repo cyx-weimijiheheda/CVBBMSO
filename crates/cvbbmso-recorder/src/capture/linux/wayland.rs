@@ -12,7 +12,7 @@ use std::{
 };
 
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool},
 };
 use wayland_protocols::{
@@ -447,7 +447,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.sources = Some(registry.bind(name, 1, qh, ()));
                 }
                 "zkde_screencast_unstable_v1" => {
-                    state.kwin = Some(registry.bind(name, version.min(6), qh, ()));
+                    state.kwin = Some(registry.bind(name, screencast_version(version), qh, ()));
                 }
                 "kde_output_order_v1" => {
                     let _: kde_output_order_v1::KdeOutputOrderV1 = registry.bind(name, 1, qh, ());
@@ -729,4 +729,21 @@ fn compact(
 
 fn failure(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> RecordingError {
     RecordingError::Platform(Some(io::Error::other(error)))
+}
+
+// KWin may advertise a newer protocol than the generated client understands.
+// Binding it would allow events absent from our event decoder.
+fn screencast_version(advertised: u32) -> u32 {
+    advertised.min(zkde_screencast_unstable_v1::ZkdeScreencastUnstableV1::interface().version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kwin_six_negotiates_the_generated_protocol_version() {
+        assert_eq!(screencast_version(6), 4);
+        assert_eq!(screencast_version(1), 1);
+    }
 }
