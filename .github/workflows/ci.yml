@@ -164,27 +164,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-x64-installer
-      - name: Build the candidate MSI
+      - name: Build the candidate EXE installer
         env:
           MONITOR_ORIGIN: ${{ inputs.windows_candidate_origin }}
-        run: ./scripts/windows/build-msi.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-candidate"
+        run: ./scripts/windows/build-exe.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-candidate"
       - name: Verify installation, imports and uninstall
-        run: ./scripts/windows/test-msi-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-candidate"
+        run: ./scripts/windows/test-exe-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-candidate"
       - name: Store the candidate for acceptance
         uses: actions/upload-artifact@v4
         with:
           name: cvbbmso-windows-x64-candidate-${{ github.sha }}
           path: |
-            ${{ runner.temp }}/cvbbmso-candidate/*.msi
+            ${{ runner.temp }}/cvbbmso-candidate/*-setup.exe
             ${{ runner.temp }}/cvbbmso-candidate/candidate.json
           if-no-files-found: error
           retention-days: 7
-      - name: Store MSI diagnostics on failure
+      - name: Store installer diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: cvbbmso-windows-x64-msi-logs
+          name: cvbbmso-windows-x64-installer-logs
           path: ${{ runner.temp }}/cvbbmso-candidate/*.log
+          if-no-files-found: ignore
           retention-days: 7
 
   deny:
