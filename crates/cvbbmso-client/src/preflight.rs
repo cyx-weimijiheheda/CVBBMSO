@@ -8,23 +8,36 @@ use tokio::sync::watch;
 #[path = "preflight/command.rs"]
 pub(crate) mod command;
 #[path = "preflight/evidence.rs"]
+#[cfg(any(test, windows, target_os = "macos"))]
+#[cfg_attr(
+    all(test, target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "native smoke uses a custom harness; evidence unit tests run in integration tests"
+    )
+)]
 pub(crate) mod evidence;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    all(test, target_os = "linux"),
+    allow(dead_code, reason = "native smoke uses a custom harness")
+)]
 pub(crate) enum Diagnostic {
     GuestIdentity,
     HardwareIdentity,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), any(test, windows)))]
     HypervisorPresent,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), any(test, windows)))]
     PlaceholderIdentity,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), any(test, windows)))]
     UnrecognizedGuestIdentity,
     ProbeUnavailable,
     ProbeFailed,
     TimedOut,
     InvalidEvidence,
+    #[cfg(any(test, windows, target_os = "macos"))]
     ConflictingEvidence,
     Interrupted,
 }

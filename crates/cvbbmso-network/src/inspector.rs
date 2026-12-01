@@ -60,6 +60,9 @@ impl Inspector {
     ///
     /// Returns [`NetworkError::Platform`] if the platform inspection fails.
     pub async fn check_proxy() -> Result<ProxyState, NetworkError> {
+        #[cfg(target_os = "linux")]
+        return proxy::inspect().await;
+        #[cfg(not(target_os = "linux"))]
         // Reading the system proxy configuration calls blocking platform APIs
         // (and, on macOS, a per-user System Configuration session), so it runs
         // off the async runtime. A join error means the adapter produced no
@@ -74,7 +77,7 @@ impl Inspector {
     /// # Errors
     ///
     /// Returns an error when the routing table cannot be read.
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn tunnel_configured() -> Result<bool, NetworkError> {
         crate::tunnel::inspect().await
     }

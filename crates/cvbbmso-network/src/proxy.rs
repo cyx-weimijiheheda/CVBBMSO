@@ -7,9 +7,11 @@
 
 mod env;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod other;
 #[cfg(windows)]
 #[allow(
@@ -20,7 +22,7 @@ mod windows;
 
 #[cfg(target_os = "macos")]
 use self::macos as platform;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 use self::other as platform;
 #[cfg(windows)]
 use self::windows as platform;
@@ -89,11 +91,20 @@ impl ProxyFacts {
 ///
 /// Returns [`NetworkError::Platform`] when the platform adapter cannot read the
 /// configuration at all.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn inspect() -> Result<ProxyState, NetworkError> {
     if env::proxy_configured() {
         return Ok(ProxyState::Configured);
     }
     platform::inspect()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn inspect() -> Result<ProxyState, NetworkError> {
+    if env::proxy_configured() {
+        return Ok(ProxyState::Configured);
+    }
+    linux::inspect().await
 }
 
 #[cfg(test)]

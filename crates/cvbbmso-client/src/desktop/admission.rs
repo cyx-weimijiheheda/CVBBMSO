@@ -65,6 +65,8 @@ pub(super) enum Failure {
     GuardLost,
     #[cfg(target_os = "macos")]
     ScreenPermission,
+    #[cfg(target_os = "linux")]
+    LinuxScreenUnavailable,
     #[cfg(target_os = "macos")]
     ScreenRestartRequired,
 }
@@ -169,6 +171,8 @@ impl Failure {
             Self::GuardLost => {
                 "考试网络限制异常失效，客户端已结束当前考试会话。请联系监考老师后再重新启动客户端。"
             }
+            #[cfg(target_os = "linux")]
+            Self::LinuxScreenUnavailable => "无法录制考试屏幕，请检查桌面环境与录屏权限后重试。",
             #[cfg(target_os = "macos")]
             Self::ScreenPermission => {
                 "尚未获得录屏权限。请前往「系统设置 → 隐私与安全性 → 录屏与系统录音」打开 CVBBMSO 开关，再点击「重试考试环境检查」。"
@@ -326,7 +330,7 @@ impl Admission {
     }
 
     pub(super) fn request_exit(&self, app: &AppHandle) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.set(app, Status::Exiting, |status| status != Status::Exiting);
             true
@@ -527,14 +531,14 @@ enum Prepared {
 enum Work {
     Preflight(JoinHandle<Result<Prepared, Failure>>),
     Install(JoinHandle<Result<Guard, Failure>>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Screen(JoinHandle<Result<(), Failure>>),
 }
 
 enum Completed {
     Preflight(Result<Prepared, Failure>),
     Install(Result<Guard, Failure>),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Screen(Result<(), Failure>),
 }
 
@@ -546,7 +550,7 @@ async fn completed(work: Option<&mut Work>) -> Completed {
         Some(Work::Install(work)) => {
             Completed::Install(work.await.unwrap_or(Err(Failure::InspectionFailed)))
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Some(Work::Screen(work)) => {
             Completed::Screen(work.await.unwrap_or(Err(Failure::InspectionFailed)))
         }
@@ -577,7 +581,7 @@ async fn run(
         if checking && work.is_none() && guard.is_none() {
             work = Some(Work::Preflight(tokio::spawn(prepare(app.clone()))));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if checking && work.is_none() && guard.is_some() && network_monitor.is_none() {
             let app = app.clone();
             work = Some(Work::Screen(tokio::spawn(async move {
@@ -599,7 +603,7 @@ async fn run(
                         }
                     }
                     Some(Work::Preflight(task)) => task.abort(),
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     Some(Work::Screen(task)) => task.abort(),
                     None => {}
                 }
@@ -645,7 +649,7 @@ async fn run(
                     Completed::Preflight(Err(error)) | Completed::Install(Err(error)) => {
                         admission.set(&app, Status::Blocked(error), |status| status == Status::Checking);
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     Completed::Screen(result) => {
                         if admission.status() == Status::Checking {
                             match result {
@@ -758,7 +762,7 @@ async fn install(app: AppHandle, prepared: Prepared) -> Result<Guard, Failure> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn install_failure(_: NetworkError) -> Failure {
     Failure::GuardInstallFailed
 }
@@ -790,4 +794,13 @@ async fn check_screen(app: &AppHandle) -> Result<(), Failure> {
     })
     .map_err(|_| Failure::InspectionFailed)?;
     result.await.map_err(|_| Failure::InspectionFailed)?
+}
+
+#[cfg(target_os = "linux")]
+async fn check_screen(app: &AppHandle) -> Result<(), Failure> {
+    #[cfg(test)]
+    if app.try_state::<fixture::Admission>().is_some() {
+        return Ok(());
+    }
+    platform::capture_source(app, super::UI).await.map(|_| ())
 }

@@ -29,6 +29,7 @@ mod input;
 use input::VideoInput;
 
 pub(super) struct Job {
+    pub(super) source: Option<crate::CaptureSource>,
     pub(super) store: SegmentStore,
     pub(super) policy: RecordingPolicy,
     pub(super) events: Arc<Events>,
@@ -44,8 +45,14 @@ type FrameSink<'a> = dyn FnMut(SampledFrame) -> Result<ControlFlow<()>, Recordin
 
 impl Job {
     pub(super) fn platform(self, stop: &AtomicBool, ready: oneshot::Sender<()>) -> Outcome {
+        let source = self.source.clone();
         self.run::<NativeEncoder>(stop, ready, |policy, stop, started, sink| {
-            capture::run_started(policy, stop, started, sink)
+            let source = source.as_ref().ok_or_else(|| {
+                RecordingError::Platform(Some(io::Error::other(
+                    "finalization-only recording cannot capture",
+                )))
+            })?;
+            capture::run_started(policy, source, stop, started, sink)
         })
     }
 
@@ -123,16 +130,22 @@ pub(super) trait VideoEncoder: Sized {
     fn config(&self) -> Result<AvcConfig, RecordingError>;
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(super) type NativeEncoder = crate::encode::Encoder;
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 impl VideoEncoder for NativeEncoder {
     fn open(width: u32, height: u32, fps: u32) -> Result<Self, RecordingError> {
         Self::open(width, height, fps, crate::encode::DEFAULT_BITRATE)
     }
 
     fn force_keyframe(&mut self) -> Result<(), RecordingError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.force_keyframe();
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
         self.force_keyframe()
     }
 
@@ -141,18 +154,28 @@ impl VideoEncoder for NativeEncoder {
     }
 
     fn flush(&mut self) -> Result<Vec<Sample>, RecordingError> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(self.flush())
+        }
+        #[cfg(not(target_os = "linux"))]
         self.flush()
     }
 
     fn config(&self) -> Result<AvcConfig, RecordingError> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(self.config())
+        }
+        #[cfg(not(target_os = "linux"))]
         self.config()
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 enum NativeEncoder {}
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl VideoEncoder for NativeEncoder {
     fn open(_width: u32, _height: u32, _fps: u32) -> Result<Self, RecordingError> {
         Err(RecordingError::Encoder(None))

@@ -35,6 +35,7 @@ cvbbmso-recorder = { version = "1.0.4", path = "crates/cvbbmso-recorder" }
 dispatch2 = { version = "0.3", default-features = false, features = ["objc2", "std"] }
 futures-util = { version = "0.3.34", default-features = false }
 http = "1.0"
+gtk = { version = "0.19", default-features = false }
 insta = { version = "1.43", features = ["json"] }
 libc = "0.2"
 migration = { version = "1.0.4", path = "crates/cvbbmso-domain/migration", default-features = false }
@@ -47,6 +48,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSA
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "std"] }
 objc2-video-toolbox = { version = "0.3", default-features = false, features = ["VTCompressionProperties", "VTCompressionSession", "VTErrors", "VTSession", "objc2", "objc2-core-media", "objc2-core-video", "std"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKHTTPCookieStore", "block2"] }
+openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
+pipewire = { version = "0.10.1", default-features = false }
 proptest = "1.7"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
@@ -78,10 +81,17 @@ url = "2.5.9"
 uuid = { version = "1.11", default-features = false, features = ["serde"] }
 # Match the WebView2 COM bindings exposed by Tauri's Windows webview.
 webview2-com = "0.39"
+webkit2gtk = { version = "3.0", default-features = false }
 windows = { version = "0.61", default-features = false }
 windows-core = "0.62"
 windows-sys = "0.61"
 wiremock = "0.6"
+wayland-client = { version = "0.31.15", default-features = false }
+wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging", "unstable"] }
+wayland-protocols-plasma = { version = "0.3.12", default-features = false, features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["client"] }
+x11rb = { version = "0.14", default-features = false, features = ["randr", "shm"] }
+zbus = { version = "6.5", default-features = false, features = ["tokio", "proxy"] }
 zip = { version = "9.0", default-features = false }
 
 [workspace.lints.rust]

@@ -290,11 +290,20 @@ fn hello(device_id: Uuid, instance_id: Uuid, state: ClientState) -> ClientMessag
 }
 
 fn platform() -> Platform {
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         Platform::Macos
-    } else {
+    }
+    #[cfg(windows)]
+    {
         Platform::Windows
     }
+    #[cfg(target_os = "linux")]
+    {
+        Platform::Linux
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    compile_error!("the exam runtime requires a supported desktop platform");
 }
 
 fn code_error(code: &str) -> ExamError {

@@ -15,6 +15,18 @@ fn at(value: &str) -> OffsetDateTime {
         .expect("valid timestamp")
 }
 
+#[test]
+fn linux_platform_has_its_own_wire_identity() {
+    assert_eq!(
+        serde_json::to_string(&Platform::Linux).expect("serialize Linux"),
+        "\"linux\""
+    );
+    assert_eq!(
+        serde_json::from_str::<Platform>("\"linux\"").expect("parse Linux"),
+        Platform::Linux
+    );
+}
+
 fn digest(fill: char) -> Sha256Digest {
     Sha256Digest::parse(&fill.to_string().repeat(64)).expect("valid digest")
 }

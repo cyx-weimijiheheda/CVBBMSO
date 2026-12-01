@@ -11,6 +11,8 @@ mod backend;
 mod cleanup;
 #[cfg(target_os = "macos")]
 mod commands;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
 mod policy;
 mod resolver;
 mod services;
@@ -25,10 +27,12 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use self::LocalGuard as ClientGuard;
 use self::allow_set::AllowSet;
 use self::backend::GuardBackend;
+#[cfg(target_os = "linux")]
+use self::linux::Session as ClientGuard;
 use self::policy::{Plan, Service, Target, Transport, ValidatedPolicy};
 use self::resolver::{Resolver, SystemResolver};
 use self::services::Services;
@@ -161,9 +165,9 @@ impl LocalGuard {
         let endpoints = self.endpoints.clone();
         let runtime = Arc::clone(&self.runtime);
         let refresh = tokio::task::spawn_blocking(move || {
+            let config = Services::discover()?;
             let mut runtime = runtime.lock().map_err(|_| NetworkError::Platform)?;
             backend.verify()?;
-            let config = Services::discover()?;
             if runtime.config != config {
                 // The new resolver must be reachable before DNS queries can
                 // refresh the origins after a network change.

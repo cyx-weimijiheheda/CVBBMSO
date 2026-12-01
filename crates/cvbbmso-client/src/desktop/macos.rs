@@ -9,13 +9,11 @@ use url::Url;
 
 #[path = "macos/authorization.rs"]
 pub(super) mod authorization;
-#[path = "macos/cookie_scope.rs"]
-mod cookie_scope;
 
 use super::admission::Failure;
 use super::browser::is_home;
+use super::cookie_scope::matches_cookie;
 use crate::policy::permits;
-use cookie_scope::matches_cookie;
 
 #[cfg(not(test))]
 pub(super) fn is_root() -> bool {

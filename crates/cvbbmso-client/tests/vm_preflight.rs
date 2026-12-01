@@ -3,6 +3,14 @@
 #[path = "../src/preflight.rs"]
 mod preflight;
 
+#[cfg(target_os = "linux")]
+#[path = "../src/preflight/linux.rs"]
+#[allow(
+    dead_code,
+    reason = "only the Linux classifier is exercised without a real host probe"
+)]
+mod linux_probe;
+
 mod admission {
     use std::future::ready;
 

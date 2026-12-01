@@ -9,9 +9,8 @@ mod mkv;
 mod mp4;
 
 pub(crate) use avc::{AvcConfig, with_centered_chroma};
-// Annex B parsing and AVCC framing exist only for the Media Foundation encoder,
-// which is the sole Windows consumer; other targets never read raw NAL streams.
-#[cfg(windows)]
+// Media Foundation and OpenH264 emit Annex B access units.
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) use avc::{annex_b_nals, length_prefixed, nal_type};
 pub(crate) use mkv::MkvFile;
 pub(crate) use mkv::MkvWriter;

@@ -535,6 +535,7 @@ fn start_monitor(
     Ok((monitor, connections))
 }
 
+#[allow(clippy::too_many_lines, reason = "sequential desktop smoke scenario")]
 async fn start_fixture(
     requests: Arc<AtomicUsize>,
 ) -> io::Result<(SocketAddr, SocketAddr, Arc<AtomicUsize>)> {
@@ -979,6 +980,7 @@ async fn exercise(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines, reason = "sequential desktop smoke scenario")]
 async fn check_navigation_toolbar(app: &AppHandle, oj: &Webview) -> Result<(), Error> {
     let toolbar = app
         .get_webview(browser::TOOLBAR)
@@ -1193,20 +1195,17 @@ async fn open_fixture_browser(app: &AppHandle, ui: &WebviewWindow) -> Result<Web
         }
     })
     .await;
-    let oj = match opened {
-        Ok(oj) => oj,
-        Err(_) => {
-            let message = evaluate(
-                ui.as_ref(),
-                "document.querySelector('#session').textContent",
-            )
-            .await
-            .unwrap_or(Value::Null);
-            return Err(io::Error::other(format!(
-                "Local command did not open the Accoding login page. Control message: {message}"
-            ))
-            .into());
-        }
+    let Ok(oj) = opened else {
+        let message = evaluate(
+            ui.as_ref(),
+            "document.querySelector('#session').textContent",
+        )
+        .await
+        .unwrap_or(Value::Null);
+        return Err(io::Error::other(format!(
+            "Local command did not open the Accoding login page. Control message: {message}"
+        ))
+        .into());
     };
     wait_for_webview(&oj, "document.title === 'Fixture login'", "remote fixture").await?;
     Ok(oj)

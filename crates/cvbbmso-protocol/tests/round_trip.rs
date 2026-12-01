@@ -35,7 +35,11 @@ fn arb_uuid() -> impl Strategy<Value = Uuid> {
 }
 
 fn arb_platform() -> impl Strategy<Value = Platform> {
-    prop_oneof![Just(Platform::Windows), Just(Platform::Macos)]
+    prop_oneof![
+        Just(Platform::Windows),
+        Just(Platform::Macos),
+        Just(Platform::Linux)
+    ]
 }
 
 fn arb_client_state() -> impl Strategy<Value = ClientState> {

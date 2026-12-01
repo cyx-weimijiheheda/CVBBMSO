@@ -52,12 +52,24 @@ pub(crate) fn run(
     stopped: &AtomicBool,
     sink: impl FnMut(SampledFrame) -> Result<ControlFlow<()>, RecordingError>,
 ) -> Result<(), RecordingError> {
-    run_started(policy, stopped, || {}, sink)
+    RecordingPolicy::new(policy.segment_duration_secs, policy.fps)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    if stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    run_started(
+        policy,
+        &crate::CaptureSource::detect(None)?,
+        stopped,
+        || {},
+        sink,
+    )
 }
 
 /// Runs the sampler, announcing readiness after the first frame reaches the sink.
 pub(crate) fn run_started(
     policy: RecordingPolicy,
+    source: &crate::CaptureSource,
     stopped: &AtomicBool,
     started: impl FnOnce(),
     sink: impl FnMut(SampledFrame) -> Result<ControlFlow<()>, RecordingError>,
@@ -69,7 +81,13 @@ pub(crate) fn run_started(
     if stopped.load(Ordering::Acquire) {
         return Ok(());
     }
-    let mut desktop = Desktop::open(fps.get())?;
+    #[cfg(target_os = "linux")]
+    let mut desktop = Desktop::open(fps.get(), source)?;
+    #[cfg(not(target_os = "linux"))]
+    let mut desktop = {
+        let _ = source;
+        Desktop::open(fps.get())?
+    };
     let mut clock = MonotonicClock(Instant::now());
     sample_started(&mut desktop, &mut clock, fps, stopped, started, sink)
 }

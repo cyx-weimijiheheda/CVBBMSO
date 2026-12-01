@@ -90,6 +90,7 @@ async fn open(directory: &TempDir) -> (Recorder, tokio::sync::mpsc::Receiver<Rec
         OJ_USER_ID,
         candidate_dir(directory, OJ_USER_ID),
         RecordingPolicy::new(1, 10).expect("policy"),
+        None,
     )
     .await
     .expect("open recorder")

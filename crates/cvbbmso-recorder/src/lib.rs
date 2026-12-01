@@ -15,8 +15,10 @@ mod encode;
 mod error;
 mod event;
 mod recorder;
+mod source;
 mod store;
 
 pub use error::RecordingError;
 pub use event::RecorderEvent;
 pub use recorder::Recorder;
+pub use source::{CaptureSource, DisplayHint};

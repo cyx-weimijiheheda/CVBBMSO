@@ -26,6 +26,7 @@ use tokio::{
 use url::Url;
 use uuid::Uuid;
 
+pub use cvbbmso_recorder::{CaptureSource, DisplayHint};
 pub use error::ExamError;
 pub use monitor::Monitor;
 
@@ -128,8 +129,9 @@ impl Exam {
         config: ExamConfig,
         exam_id: Uuid,
         cookies: AccodingCookies,
+        source: CaptureSource,
     ) -> Result<ExamHandle, ExamError> {
-        Self::launch(config, exam_id, cookies, None).await
+        Self::launch(config, exam_id, cookies, None, Some(source)).await
     }
 
     /// Resumes finalization of an ended exam for a previously verified candidate.
@@ -149,7 +151,7 @@ impl Exam {
         cookies: AccodingCookies,
         expected_user: i64,
     ) -> Result<ExamHandle, ExamError> {
-        Self::launch(config, exam_id, cookies, Some(expected_user)).await
+        Self::launch(config, exam_id, cookies, Some(expected_user), None).await
     }
 
     async fn launch(
@@ -157,6 +159,7 @@ impl Exam {
         exam_id: Uuid,
         cookies: AccodingCookies,
         finalizing_user: Option<i64>,
+        source: Option<CaptureSource>,
     ) -> Result<ExamHandle, ExamError> {
         let monitor = Monitor::new(config.server_base.clone(), None)?;
         runtime::launch(
@@ -169,7 +172,7 @@ impl Exam {
                 finalizing_user,
             },
             move |oj_user_id, candidate_dir, policy| {
-                Recorder::open(exam_id, oj_user_id, candidate_dir, policy)
+                Recorder::open(exam_id, oj_user_id, candidate_dir, policy, source)
             },
         )
         .await

@@ -21,6 +21,7 @@ use super::{
 };
 use crate::desktop::{Desktop, smoke::FIXTURE_USER_ID};
 
+#[allow(clippy::too_many_lines, reason = "sequential desktop smoke scenario")]
 pub(super) async fn exercise(
     app: &AppHandle,
     ui: &WebviewWindow,
@@ -146,13 +147,13 @@ async fn open_recording_fixture(
         .join(FIRST.to_string())
         .join(FIXTURE_USER_ID.to_string())
         .join("recording");
-    if !capture_display {
+    if capture_display {
+        open_enrolled_fixture(app, ui).await?;
+    } else {
         seed_recording(&recording_dir)?;
         seed_journal(&data_dir, FIRST, "recording", "capturing")?;
         seed_journal(&data_dir, ENDED, "finished", "failed")?;
         check_recovery_account(app, ui, fixture).await?;
-    } else {
-        open_enrolled_fixture(app, ui).await?;
     }
     Ok(recording_dir)
 }

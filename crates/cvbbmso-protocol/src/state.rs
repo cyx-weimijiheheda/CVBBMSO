@@ -11,6 +11,8 @@ pub enum Platform {
     Windows,
     /// Apple macOS.
     Macos,
+    /// GNU/Linux with an X11 or Wayland desktop session.
+    Linux,
 }
 
 /// Stage of the client exam runtime.

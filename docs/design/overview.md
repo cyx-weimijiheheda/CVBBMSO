@@ -1,5 +1,7 @@
 # cvbbmso — 系统总览
 
+Linux 扩展的目标契约及验收边界见 [Linux 客户端契约](linux.md)。
+
 `cvbbmso` 是面向 Windows、macOS 的程设考试客户端和监考服务端。学生通过内置受控浏览器访问 [Accoding](https://accoding.buaa.edu.cn)，服务端使用 Accoding 的 `connect.sid` Cookie 复验学生身份。考试时间由服务器统一控制：服务器通过单条 WebSocket 连接下发开始、结束指令；客户端在同一连接中发送心跳、运行状态、异常事件与录像摘要。
 
 本文档定义系统边界、术语、模块职责和跨模块协作。各 crate 文档定义自己的公开接口、职责和跨模块行为；数据库表结构、内部状态机、线程/任务划分由实现决定。

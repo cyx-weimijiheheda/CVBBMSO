@@ -687,10 +687,24 @@ async fn connect(
             ExamCommandError::SessionUnreadable
         }
     })?;
-    Exam::connect(config(&app, instance_id).await?, exam_id, cookies.clone())
+    #[cfg(target_os = "linux")]
+    let source = super::platform::capture_source(&app, OJ_WINDOW)
         .await
-        .map(|handle| (handle, cookies))
-        .map_err(ExamCommandError::from)
+        .map_err(|_| ExamCommandError::RecordingFailed)?;
+    #[cfg(not(target_os = "linux"))]
+    let source = tokio::task::spawn_blocking(|| cvbbmso_exam::CaptureSource::detect(None))
+        .await
+        .map_err(|_| ExamCommandError::RecordingFailed)?
+        .map_err(|_| ExamCommandError::RecordingFailed)?;
+    Exam::connect(
+        config(&app, instance_id).await?,
+        exam_id,
+        cookies.clone(),
+        source,
+    )
+    .await
+    .map(|handle| (handle, cookies))
+    .map_err(ExamCommandError::from)
 }
 
 async fn config(app: &AppHandle, instance_id: Uuid) -> Result<ExamConfig, ExamCommandError> {
