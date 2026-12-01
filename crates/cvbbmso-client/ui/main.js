@@ -76,6 +76,9 @@ const admissionErrors = new Map([
   ["guard_lost", "考试网络限制异常失效，客户端已结束当前考试会话。请联系监考老师后再重新启动客户端。"],
   ["screen_permission", "尚未获得录屏权限。请前往「系统设置 → 隐私与安全性 → 录屏与系统录音」打开 CVBBMSO 开关，再点击「重试考试环境检查」。"],
   ["screen_restart_required", "录屏权限已开启，需要重启客户端生效。请先退出客户端，再从「应用程序」重新打开 CVBBMSO。"],
+  ["linux_authorization_failed", "Linux 管理员授权失败或已取消。请确认桌面认证代理已启动；Sway、Hyprland 等会话需要运行 polkit 认证代理。"],
+  ["linux_tools_unavailable", "缺少 Linux 运行工具，请安装 pkexec、nftables、iproute2、GSettings 和 systemd。"],
+  ["linux_services_unavailable", "考试网络恢复服务未运行，请确认使用 systemd 并重新安装客户端，检查 cvbbmso-egress-recover.timer。"],
   ["linux_screen_unavailable", "无法录制考试屏幕，请检查桌面环境与录屏权限后重试。"],
 ]);
 const runtimeNetworkErrors = new Map([

@@ -46,6 +46,7 @@ for format in deb rpm; do
     [[ ${#packages[@]} = 1 ]] || { printf 'Expected one %s package.\n' "$format" >&2; exit 1; }
     cp -- "${packages[0]}" "$output/CVBBMSO-${version}-${architecture}.$format"
 done
+python3 scripts/linux/verify-rpm.py "$output/CVBBMSO-${version}-${architecture}.rpm"
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
     -C target/linux-package -czf "$output/CVBBMSO-${version}-${architecture}.tar.gz" \
     payload install.sh uninstall.sh install-common.sh README.md

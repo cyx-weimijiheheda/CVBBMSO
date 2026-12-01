@@ -2,6 +2,7 @@
 """Stage a single Linux architecture and generate package-manager hooks."""
 
 import pathlib
+import re
 import shutil
 import json
 import subprocess
@@ -15,6 +16,13 @@ release = repo / "target" / target / "release"
 if stage.exists():
     shutil.rmtree(stage)
 payload.mkdir(parents=True)
+
+# Keep the declared package floor honest when a developer uses a newer host.
+for binary in ("cvbbmso-client", "cvbbmso-egress"):
+    versions = subprocess.check_output(["readelf", "--version-info", release / binary], text=True)
+    required = [tuple(map(int, value.split("."))) for value in re.findall(r"GLIBC_([0-9.]+)", versions)]
+    if not required or max(required) > (2, 39):
+        raise SystemExit("Build on the pinned glibc 2.39 baseline; the binary exceeds the package ABI floor.")
 
 # Include the resolved build graph and upstream license/notice files. These
 # records also cover build dependencies; they do not assert static linkage.
@@ -61,7 +69,7 @@ for kind in ("deb", "rpm"):
 
 common = (repo / "deploy/linux/install-common.sh").read_text()
 hooks = {
-    "pre-install": "case ${1-} in install|upgrade) cv_prepare deb ;; [0-9]*) cv_prepare rpm ;; *) cv_fail 'Unexpected package-manager installation operation.' ;; esac\n",
+    "pre-install": "cv_check_abi\ncase ${1-} in install|upgrade) cv_prepare deb ;; [0-9]*) cv_prepare rpm ;; *) cv_fail 'Unexpected package-manager installation operation.' ;; esac\n",
     "post-install": "cv_finish\n",
     "pre-remove": "case ${1-} in remove|deconfigure|0) cv_prepare \"$(cat /usr/share/cvbbmso/install-origin)\"; cv_disable ;; esac\n",
     "post-remove": "case ${1-} in remove|purge|0) cv_removed ;; esac\n",

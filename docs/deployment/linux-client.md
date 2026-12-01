@@ -52,3 +52,11 @@ bash scripts/linux/sign.sh target/linux-candidate FULL_GPG_FINGERPRINT
 脚本先给 RPM 写入包内签名，再计算最终文件哈希。DEB、tar.gz 和 RPM 均生成 `.asc` 分离签名；统一 `SHA256SUMS` 也有签名。验证使用临时 RPM keyring，不向宿主 RPM 数据库导入发布公钥。指定签名密钥后，签名或验证失败会使流程失败，不会退回未签名成功状态。
 
 安装方需从可信渠道确认 `release-key.asc` 的完整指纹；仅把新生成的公钥随包分发不能自动建立发布者信任。DEB 的直接下载签名须先手动验证；以后若建立 APT 仓库，应另外签署 InRelease/Release 元数据。[APT 签名说明](https://manpages.debian.org/bookworm/apt/apt-secure.8.en.html)
+
+## 兼容性与安装前检查
+
+当前二进制仍以 glibc 2.39 为最低基线，不能在旧 glibc 或 musl 系统上直接运行。RPM/DEB 显式声明该版本下限；打包脚本检查主程序和 helper 的 ELF 符号版本，防止在更新系统上构建后仍错误地标注旧基线。tar 安装器在修改系统前检查 glibc、所需命令和两个程序的动态库，缺失时退出并说明原因。
+
+安装包增加 PipeWire 服务和系统证书依赖。Plasma 5 会话使用 kreadconfig5，Plasma 6 使用 kreadconfig6；版本信息缺失时只在工具不存在的情况下尝试另一个工具，查询失败不会当成没有代理。KConfig 工具作为推荐依赖声明，使用禁用推荐安装或 tar 包时须自行安装与桌面匹配的工具。
+
+客户端在请求管理员授权前检查运行工具和恢复定时器。缺少工具、恢复服务未运行和管理员授权失败分别给出提示。安装了 systemd 软件包但没有以 systemd 启动的系统仍不支持守卫；polkit 图形认证代理需要由桌面会话提供，不能仅靠 pkexec 软件包代替。PipeWire 服务与桌面采集接口也必须实际可用。

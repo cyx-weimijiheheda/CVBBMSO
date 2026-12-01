@@ -67,6 +67,12 @@ pub(super) enum Failure {
     ScreenPermission,
     #[cfg(target_os = "linux")]
     LinuxScreenUnavailable,
+    #[cfg(target_os = "linux")]
+    LinuxToolsUnavailable,
+    #[cfg(target_os = "linux")]
+    LinuxServicesUnavailable,
+    #[cfg(target_os = "linux")]
+    LinuxAuthorizationFailed,
     #[cfg(target_os = "macos")]
     ScreenRestartRequired,
 }
@@ -170,6 +176,18 @@ impl Failure {
             }
             Self::GuardLost => {
                 "考试网络限制异常失效，客户端已结束当前考试会话。请联系监考老师后再重新启动客户端。"
+            }
+            #[cfg(target_os = "linux")]
+            Self::LinuxAuthorizationFailed => {
+                "Linux 管理员授权失败或已取消。请确认桌面认证代理已启动；Sway、Hyprland 等会话需要运行 polkit 认证代理。"
+            }
+            #[cfg(target_os = "linux")]
+            Self::LinuxToolsUnavailable => {
+                "缺少 Linux 运行工具，请安装 pkexec、nftables、iproute2、GSettings 和 systemd。"
+            }
+            #[cfg(target_os = "linux")]
+            Self::LinuxServicesUnavailable => {
+                "考试网络恢复服务未运行，请确认使用 systemd 并重新安装客户端，检查 cvbbmso-egress-recover.timer。"
             }
             #[cfg(target_os = "linux")]
             Self::LinuxScreenUnavailable => "无法录制考试屏幕，请检查桌面环境与录屏权限后重试。",
@@ -677,6 +695,8 @@ async fn prepare(app: AppHandle) -> Result<Prepared, Failure> {
         fake.check_network()?;
         return Ok(Prepared::Fixture(fake.inner().clone()));
     }
+    #[cfg(target_os = "linux")]
+    platform::check_environment().await?;
     #[cfg(windows)]
     if !platform::is_elevated() {
         return Err(Failure::ElevationRequired);
@@ -762,9 +782,17 @@ async fn install(app: AppHandle, prepared: Prepared) -> Result<Guard, Failure> {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 fn install_failure(_: NetworkError) -> Failure {
     Failure::GuardInstallFailed
+}
+
+#[cfg(target_os = "linux")]
+fn install_failure(error: NetworkError) -> Failure {
+    match error {
+        NetworkError::PermissionDenied => Failure::LinuxAuthorizationFailed,
+        _ => Failure::GuardInstallFailed,
+    }
 }
 
 #[cfg(target_os = "macos")]

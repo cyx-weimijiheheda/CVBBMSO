@@ -40,3 +40,11 @@ CVBBMSO_CAPTURE_DIR=/tmp/cvbbmso-record-test cargo run -p cvbbmso-recorder --exa
 迁移后固定 Rust 1.99.1 的全工作区严格 Clippy 和 380 项测试通过，格式检查通过。Linux 改动不覆盖上游 `.github/` 内容。之前的真实桌面短录像和打包记录属于迁移前验证，不能替代新基线的完整桌面验收。
 
 迁移后 v1.0.4 的 x86_64 Release RPM、DEB、tar.gz 已实际构建，三份产物摘要验证通过，RPM 内部摘要检查通过。构建目录同时保留 v1.0.3 时，脚本仅选取当前版本，并只将当前版本的三份产物写入 candidate.json；安装和桌面流程仍待新版本实测。
+
+## 运行兼容性补强
+
+新增 Plasma 5/6 工具选择测试，Rust 全工作区共 381 项测试通过，严格 Clippy 和格式检查通过。另有两组安装器 ABI 回归测试，覆盖旧 glibc、有效基线、更新版本和无法识别的版本，不执行系统修改。
+
+RPM/DEB 声明 glibc 2.39 下限、PipeWire 服务、系统证书和 KConfig 推荐依赖。RPM 使用原生 `libc.so.6(GLIBC_2.39)(64bit)` 能力名，不能把 `glibc >= 2.39` 作为未解析的名称传给打包器。构建流程读取包头，拒绝被错误编码为名称的版本表达式。tar 安装前检查工具、ABI 和动态库；新增客户端运行工具、恢复定时器及授权失败提示。尚未在 Plasma 5 实机或缺少认证代理的桌面上验收，不能将构建和测试结果视为所有发行版可用的证明。
+
+RPM 依赖回归覆盖错误的名称表达式、合法 ABI 能力及 rich dependency；安装器与 RPM 检查共四组 Python 测试。旧包中的 `glibc >= 2.39` 虽能通过摘要验证，却不能被 DNF 解析为真实版本条件，因此仅检查 `rpm --requires` 的显示文本不足以证明依赖有效。
