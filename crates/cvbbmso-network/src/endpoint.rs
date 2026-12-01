@@ -1,7 +1,8 @@
 //! Reachability probe for the monitoring server.
 
-use std::time::Duration;
+use std::{error::Error, io, time::Duration};
 
+use tokio::time::{sleep, timeout};
 use url::Url;
 
 use crate::NetworkError;
@@ -24,36 +25,84 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Upper bound for the whole probe, including the connection and the response.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const RETRY_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(16);
+
 /// Probes the health endpoint of `origin`.
+/// Retries once after a timeout or a transient socket error.
 ///
 /// # Errors
 ///
-/// Returns [`NetworkError::Io`] when the HTTP client cannot be initialised. A
-/// request that never reaches the server is reported as
-/// [`EndpointState::Unreachable`], not as an error. An origin whose scheme is not
-/// `http` or `https` is reported as [`EndpointState::Unreachable`] without any
-/// request, because such an origin cannot be probed.
+/// Returns [`NetworkError::Io`] when the HTTP client cannot be initialised.
+/// Returns [`EndpointState::Unreachable`] when no HTTP response is received
+/// within the probe budget or the origin uses an unsupported scheme.
 pub(crate) async fn probe(origin: &Url) -> Result<EndpointState, NetworkError> {
     let Some(url) = health_url(origin) else {
         return Ok(EndpointState::Unreachable);
     };
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+    let attempts = async {
+        let response = probe_client(CONNECT_TIMEOUT, REQUEST_TIMEOUT)?
+            .get(url.clone())
+            .send()
+            .await;
+        let response = match response {
+            Err(error) if should_retry(&error) => {
+                sleep(RETRY_DELAY).await;
+                probe_client(RETRY_CONNECT_TIMEOUT, RETRY_REQUEST_TIMEOUT)?
+                    .get(url)
+                    .send()
+                    .await
+            }
+            response => response,
+        };
+
+        // Any HTTP response confirms reachability, including a non-2xx status.
+        Ok(if response.is_ok() {
+            EndpointState::Reachable
+        } else {
+            EndpointState::Unreachable
+        })
+    };
+    timeout(PROBE_TIMEOUT, attempts)
+        .await
+        .unwrap_or(Ok(EndpointState::Unreachable))
+}
+
+fn probe_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, NetworkError> {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         // A proxied answer says nothing about direct reachability, and the exam
         // forbids proxies; probe the server directly.
         .no_proxy()
         .build()
-        .map_err(|_| NetworkError::Io)?;
+        .map_err(|_| NetworkError::Io)
+}
 
-    // Any completed exchange means the server answered. The status code is
-    // irrelevant here: reachability is the question, authorisation is not.
-    Ok(match client.get(url).send().await {
-        Ok(_) => EndpointState::Reachable,
-        Err(_) => EndpointState::Unreachable,
-    })
+fn should_retry(error: &reqwest::Error) -> bool {
+    // Reqwest also treats TLS validation failures as connection errors.
+    error.is_timeout()
+        || std::iter::successors(error.source(), |&cause| cause.source()).any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::NetworkDown
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::HostUnreachable
+                )
+            })
+        })
 }
 
 /// Returns the health URL of `origin`, or `None` when the origin is not HTTP(S).
