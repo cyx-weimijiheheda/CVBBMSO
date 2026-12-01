@@ -6,12 +6,13 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     throw 'This installation test runs only on disposable GitHub-hosted runners.'
 }
 $manifest = Get-Content -Raw -LiteralPath (Join-Path $CandidateDirectory 'candidate.json') | ConvertFrom-Json
-$msi = (Resolve-Path -LiteralPath (Join-Path $CandidateDirectory $manifest.file)).Path
-if ((Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash -ne $manifest.sha256) {
+$installer = (Resolve-Path -LiteralPath (Join-Path $CandidateDirectory $manifest.file)).Path
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash -ne $manifest.sha256) {
     throw 'The installer hash does not match candidate.json.'
 }
 $installation = Join-Path $env:ProgramFiles 'CVBBMSO'
 $executable = Join-Path $installation 'cvbbmso-client.exe'
+$uninstaller = Join-Path $installation 'uninstall.exe'
 $data = Join-Path $env:LOCALAPPDATA 'edu.buaa.accoding.cvbbmso'
 $fixture = Join-Path $data "exams/$([Guid]::NewGuid())/42/recording"
 if (Test-Path -LiteralPath $executable) { throw 'The runner already has a CVBBMSO installation.' }
@@ -19,15 +20,21 @@ $fixturePath = Join-Path (New-Item -ItemType Directory -Force -Path $fixture).Fu
 $sentinel = [Guid]::NewGuid().ToString()
 Set-Content -LiteralPath $fixturePath -Value $sentinel -NoNewline
 
-function Invoke-Installer([string] $Mode, [string] $LogName) {
+function Invoke-Installer([string] $ExecutablePath, [string] $LogName) {
     $log = Join-Path $CandidateDirectory $LogName
-    # Silent installation neither launches CVBBMSO nor starts its egress guard.
-    $process = Start-Process -FilePath "$env:SystemRoot/System32/msiexec.exe" `
-        -ArgumentList "$Mode `"$msi`" /qn /norestart /L*v `"$log`"" -Wait -PassThru
-    if ($process.ExitCode -ne 0) { throw "msiexec $Mode returned $($process.ExitCode). See $LogName." }
+    Start-Transcript -LiteralPath $log | Out-Null
+    try {
+        # NSIS runs the client from a silent install only when /R is supplied.
+        Write-Host "Running $ExecutablePath /S"
+        $process = Start-Process -FilePath $ExecutablePath -ArgumentList '/S' -Wait -PassThru
+        Write-Host "Exit code: $($process.ExitCode)"
+        if ($process.ExitCode -ne 0) { throw "The installer or uninstaller failed. See $LogName." }
+    } finally {
+        Stop-Transcript | Out-Null
+    }
 }
 
-Invoke-Installer '/i' 'install.log'
+Invoke-Installer $installer 'install.log'
 try {
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         throw 'The per-machine installation did not install the client in Program Files.'
@@ -56,7 +63,7 @@ try {
         throw 'Installation changed the existing recording directory.'
     }
 } finally {
-    Invoke-Installer '/x' 'uninstall.log'
+    Invoke-Installer $uninstaller 'uninstall.log'
 }
 
 if (Test-Path -LiteralPath $executable) { throw 'The uninstaller did not remove the client.' }

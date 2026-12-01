@@ -1,10 +1,14 @@
 {
   "bundle": {
     "active": true,
-    "targets": ["msi"],
+    "targets": ["nsis"],
     "icon": ["icons/icon.ico"],
     "windows": {
       "allowDowngrades": false,
+      "nsis": {
+        "installMode": "perMachine",
+        "template": "windows/installer.nsi"
+      },
       "webviewInstallMode": {
         "type": "downloadBootstrapper",
         "silent": true

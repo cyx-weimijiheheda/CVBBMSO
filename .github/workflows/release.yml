@@ -65,7 +65,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   windows:
-    name: Build Windows x64 MSI
+    name: Build Windows x64 EXE installer
     needs: [prepare, ci]
     runs-on: windows-latest
     timeout-minutes: 35
@@ -81,17 +81,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-x64-installer
-      - name: Build the MSI
+      - name: Build the EXE installer
         env:
           MONITOR_ORIGIN: ${{ needs.prepare.outputs.origin }}
-        run: ./scripts/windows/build-msi.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-release"
+        run: ./scripts/windows/build-exe.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-release"
       - name: Verify installation, imports and uninstall
-        run: ./scripts/windows/test-msi-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-release"
-      - name: Write the MSI checksum
+        run: ./scripts/windows/test-exe-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-release"
+      - name: Write the EXE installer checksum
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          $name = "CVBBMSO_${env:VERSION}_x64_en-US.msi"
+          $name = "CVBBMSO_${env:VERSION}_x64-setup.exe"
           $directory = Join-Path $env:RUNNER_TEMP 'cvbbmso-release'
           $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $directory $name)).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText((Join-Path $directory "$name.sha256"), "$digest  $name`n")
@@ -99,15 +99,15 @@ jobs:
         with:
           name: release-package-windows-x64
           path: |
-            ${{ runner.temp }}/cvbbmso-release/*.msi
-            ${{ runner.temp }}/cvbbmso-release/*.msi.sha256
+            ${{ runner.temp }}/cvbbmso-release/*-setup.exe
+            ${{ runner.temp }}/cvbbmso-release/*-setup.exe.sha256
           if-no-files-found: error
           overwrite: true
-      - name: Store MSI diagnostics on failure
+      - name: Store installer diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: release-msi-logs
+          name: release-windows-installer-logs
           path: ${{ runner.temp }}/cvbbmso-release/*.log
           if-no-files-found: ignore
           retention-days: 7
@@ -167,7 +167,7 @@ jobs:
         working-directory: release-assets
         run: |
           packages=(
-            "CVBBMSO_${VERSION}_x64_en-US.msi"
+            "CVBBMSO_${VERSION}_x64-setup.exe"
             "CVBBMSO-$VERSION-aarch64-apple-darwin.dmg"
             "CVBBMSO-$VERSION-x86_64-apple-darwin.dmg"
           )

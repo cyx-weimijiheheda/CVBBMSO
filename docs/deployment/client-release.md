@@ -1,8 +1,8 @@
 # 客户端发布
 
-推送 `vMAJOR.MINOR.PATCH` 标签会运行 GitHub Actions 的 `Release` 工作流。标签必须指向 `main` 历史中的提交，版本号必须与 `cvbbmso-client` 的 Cargo 版本一致。CI 通过后，工作流构建 Windows x64 MSI、Apple Silicon DMG 和 Intel DMG，校验全部三个安装包的 SHA-256，然后将安装包和对应的 `.sha256` 文件发布到同一个 GitHub Release。
+推送 `vMAJOR.MINOR.PATCH` 标签会运行 GitHub Actions 的 `Release` 工作流。标签必须指向 `main` 历史中的提交，版本号必须与 `cvbbmso-client` 的 Cargo 版本一致。CI 通过后，工作流构建 Windows x64 EXE 安装包、Apple Silicon DMG 和 Intel DMG，校验全部三个安装包的 SHA-256，然后将安装包和对应的 `.sha256` 文件发布到同一个 GitHub Release。
 
-Windows MSI 为未签名版本，安装检查确认应用目录不含 PDB 调试文件。macOS 安装包文件名为 `CVBBMSO-<版本>-<目标架构>.dmg`。包内 App 和 helper 在移除符号后使用 ad hoc 签名，未经 Apple 公证。Gatekeeper 可能阻止首次启动。参见 [macOS 客户端部署](macos-client.md#考前启动)。
+Windows 安装包文件名为 `CVBBMSO_<版本>_x64-setup.exe`，未经签名。安装检查确认应用目录不含 PDB 调试文件。macOS 安装包文件名为 `CVBBMSO-<版本>-<目标架构>.dmg`。包内 App 和 helper 在移除符号后使用 ad hoc 签名，未经 Apple 公证。Gatekeeper 可能阻止首次启动。参见 [macOS 客户端部署](macos-client.md#考前启动)。
 
 ## GitHub Actions 配置
 

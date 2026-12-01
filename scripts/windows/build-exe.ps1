@@ -6,6 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $target = 'x86_64-pc-windows-msvc'
+# Refresh the custom NSIS template against upstream when changing this version.
 $tauriCli = '2.12.5'
 $origin = $null
 if ($MonitorOrigin -cnotmatch '^https://(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::[0-9]{1,5})?/?$' -or
@@ -33,7 +34,7 @@ $env:CVBBMSO_SERVER_ORIGIN = $origin.GetLeftPart([UriPartial]::Authority)
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
 Push-Location $app
 try {
-    npm exec --yes --package "@tauri-apps/cli@$tauriCli" -- tauri build --ci --bundles msi --target $target -- --locked
+    npm exec --yes --package "@tauri-apps/cli@$tauriCli" -- tauri build --ci --bundles nsis --target $target -- --locked
     if ($LASTEXITCODE -ne 0) { throw "The Tauri build failed with exit code $LASTEXITCODE." }
 } finally {
     Pop-Location
@@ -44,8 +45,8 @@ $changes = git -C $repo status --porcelain --untracked-files=all
 if ($LASTEXITCODE -ne 0 -or $changes) { throw 'The source checkout changed during the build.' }
 
 $version = ($metadata | ConvertFrom-Json).packages.Where({ $_.name -eq 'cvbbmso-client' })[0].version
-$name = "CVBBMSO_${version}_x64_en-US.msi"
-$built = Join-Path $targetDirectory "$target/release/bundle/msi/$name"
+$name = "CVBBMSO_${version}_x64-setup.exe"
+$built = Join-Path $targetDirectory "$target/release/bundle/nsis/$name"
 if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "Expected installer missing: $built" }
 $installer = Join-Path $output $name
 Copy-Item -LiteralPath $built -Destination $installer
