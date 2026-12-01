@@ -7,7 +7,7 @@
 - x86_64、aarch64，GNU/Linux，构建基线 Ubuntu 24.04，运行依赖 systemd、polkit、nftables、GTK 3、WebKitGTK 4.1；Wayland 流式采集依赖 PipeWire。
 - 各架构生成 RPM、DEB、二进制 tar.gz 和 SHA-256。tar.gz 包含安装、卸载脚本，不捆绑 glibc 和 WebKitGTK。
 - 打包必须设置有效的构建期 `CVBBMSO_SERVER_ORIGIN`，本阶段不修改 CI 和发布流程。
-- `hello.platform` 新增 `linux`。Linux 客户端投入考试前须同步部署本分支构建的服务端，已发布的 v1.0.3 服务端不识别该值；不增加旧服务端兼容分支。
+- `hello.platform` 新增 `linux`。Linux 客户端投入考试前须同步部署本分支构建的服务端，上游 v1.0.4 服务端仍不识别该值；不增加旧服务端兼容分支。
 
 ## 用户会话检查
 

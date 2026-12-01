@@ -32,3 +32,9 @@ CVBBMSO_CAPTURE_DIR=/tmp/cvbbmso-record-test cargo run -p cvbbmso-recorder --exa
 - 使用测试密钥验证签名流程；正式发布密钥尚未接入。
 
 不修改 CI。Linux 客户端使用新增的 `hello.platform = linux`，正式使用前需要同步部署支持该值的服务端。
+
+## 迁移到上游 v1.0.4
+
+以 BUAA-OJ/CVBBMSO 的 `d190452` 为基线迁移 Linux 支持，保留上游网络健康探测重试、错误提示文案、Windows EXE 安装器及 CI 更新。文案冲突采用上游内容，另加入 Linux 录屏错误。
+
+迁移后固定 Rust 1.99.1 的全工作区严格 Clippy 和 380 项测试通过，格式检查通过。Linux 改动不覆盖上游 `.github/` 内容。之前的真实桌面短录像和打包记录属于迁移前验证，不能替代新基线的完整桌面验收。

@@ -2,7 +2,7 @@
 
 目标为 x86_64、ARM64 的 GNU/Linux，提供 RPM、DEB 和二进制 tar.gz。构建基线为 Ubuntu 24.04；桌面采集实现覆盖 X11，以及具备 Mutter、KWin、ext-image-copy-capture 或 wlr-screencopy 接口的 Wayland 会话。当前完成情况和待验收项目见 [Linux 测试记录](linux-testing.md)。
 
-Linux 客户端上报 `hello.platform = linux`，投入考试前须部署同一源代码版本的服务端。已发布的 v1.0.3 服务端不识别此值。本地构建和安装不自动部署服务器或修改 GitHub Actions。
+Linux 客户端上报 `hello.platform = linux`，投入考试前须部署同一源代码版本的服务端。上游 v1.0.4 服务端仍不识别此值。本地构建和安装不自动部署服务器或修改 GitHub Actions。
 
 ## 运行依赖
 
