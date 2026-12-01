@@ -19,7 +19,6 @@ jobs:
     outputs:
       version: ${{ steps.inputs.outputs.version }}
       origin: ${{ steps.inputs.outputs.origin }}
-      revision: ${{ steps.inputs.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,8 +57,7 @@ jobs:
             echo "::error::Set the CVBBMSO_SERVER_ORIGIN repository variable to an HTTPS origin."
             exit 1
           fi
-          revision=$(git rev-parse HEAD)
-          printf 'version=%s\norigin=%s\nrevision=%s\n' "$version" "$MONITOR_ORIGIN" "$revision" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\norigin=%s\n' "$version" "$MONITOR_ORIGIN" >> "$GITHUB_OUTPUT"
 
   ci:
     name: CI
@@ -86,9 +84,9 @@ jobs:
       - name: Build the MSI
         env:
           MONITOR_ORIGIN: ${{ needs.prepare.outputs.origin }}
-        run: ./scripts/windows/build-candidate.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-release"
+        run: ./scripts/windows/build-msi.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-release"
       - name: Verify installation, imports and uninstall
-        run: ./scripts/windows/test-candidate-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-release"
+        run: ./scripts/windows/test-msi-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-release"
       - name: Write the MSI checksum
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -134,7 +132,7 @@ jobs:
           toolchain: "1.99.1"
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build and verify the ad hoc signed app in the candidate DMG
+      - name: Build and verify the DMG with an ad hoc signed app
         shell: bash
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
@@ -144,8 +142,8 @@ jobs:
         with:
           name: release-package-macos-${{ matrix.target }}
           path: |
-            target/${{ matrix.target }}/release/*-candidate.dmg
-            target/${{ matrix.target }}/release/*-candidate.dmg.sha256
+            target/${{ matrix.target }}/release/CVBBMSO-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.dmg
+            target/${{ matrix.target }}/release/CVBBMSO-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.dmg.sha256
           if-no-files-found: error
           overwrite: true
 
@@ -166,13 +164,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          SOURCE_REVISION: ${{ needs.prepare.outputs.revision }}
         working-directory: release-assets
         run: |
           packages=(
             "CVBBMSO_${VERSION}_x64_en-US.msi"
-            "CVBBMSO-$VERSION-aarch64-apple-darwin-${SOURCE_REVISION:0:12}-candidate.dmg"
-            "CVBBMSO-$VERSION-x86_64-apple-darwin-${SOURCE_REVISION:0:12}-candidate.dmg"
+            "CVBBMSO-$VERSION-aarch64-apple-darwin.dmg"
+            "CVBBMSO-$VERSION-x86_64-apple-darwin.dmg"
           )
           assets=()
           for package in "${packages[@]}"; do
@@ -187,7 +184,7 @@ jobs:
             fi
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes --title "$GITHUB_REF_NAME" \
-              --notes 'The macOS candidate DMGs contain ad hoc signed apps without Apple notarization. Gatekeeper may block them on first launch.'
+              --notes 'The macOS DMGs contain ad hoc signed apps without Apple notarization. Gatekeeper may block them on first launch.'
           fi
           gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           gh release edit "$GITHUB_REF_NAME" --draft=false

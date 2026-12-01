@@ -7,7 +7,7 @@
 在干净的 Git 工作树根目录运行以下命令，并清除本地 `TAURI_CONFIG` 覆盖。将示例域名替换为部署监考服务的 HTTPS Origin。客户端从 Windows 证书信任库验证监考服务证书，部署前应按考场组织的流程安装所需的根证书。
 
 ```powershell
-pwsh -File ./scripts/windows/build-candidate.ps1 `
+pwsh -File ./scripts/windows/build-msi.ps1 `
   -MonitorOrigin 'https://monitor.example.org' -OutputDirectory './target/windows-candidate'
 ```
 

@@ -87,10 +87,7 @@ helper="$contents/Helpers/cvbbmso-pf"
 /usr/bin/install -m 0644 "$root/docs/deployment/macos-client.md" "$stage/README.md"
 /bin/ln -s /Applications "$stage/Applications"
 
-leaf="CVBBMSO-$version-$target-${revision:0:12}.dmg"
-if [[ $mode == candidate ]]; then
-    leaf="${leaf%.dmg}-candidate.dmg"
-fi
+leaf="CVBBMSO-$version-$target.dmg"
 image="$work/$leaf"
 /usr/bin/hdiutil create -quiet -format UDZO -fs HFS+ -volname CVBBMSO -srcfolder "$stage" "$image"
 if [[ $mode == release ]]; then

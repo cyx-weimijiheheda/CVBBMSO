@@ -167,9 +167,9 @@ jobs:
       - name: Build the candidate MSI
         env:
           MONITOR_ORIGIN: ${{ inputs.windows_candidate_origin }}
-        run: ./scripts/windows/build-candidate.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-candidate"
+        run: ./scripts/windows/build-msi.ps1 -MonitorOrigin $env:MONITOR_ORIGIN -OutputDirectory "$env:RUNNER_TEMP/cvbbmso-candidate"
       - name: Verify installation, imports and uninstall
-        run: ./scripts/windows/test-candidate-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-candidate"
+        run: ./scripts/windows/test-msi-install.ps1 -CandidateDirectory "$env:RUNNER_TEMP/cvbbmso-candidate"
       - name: Store the candidate for acceptance
         uses: actions/upload-artifact@v4
         with:

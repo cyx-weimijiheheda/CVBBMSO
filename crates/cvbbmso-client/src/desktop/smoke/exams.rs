@@ -625,7 +625,7 @@ async fn check_pending_open(
             message: FIXTURE_SESSION.into(),
         })
         .await?;
-    wait_for(ui, "document.querySelector('#exam-session-feedback').textContent === '监考服务未核验到本场考试的报名。' && document.querySelector('#current-exam').hidden && window.examEvents.length === 0 && !document.querySelector('.open-exam').disabled", "initial rejection without a connected view").await?;
+    wait_for(ui, "document.querySelector('#exam-session-feedback').textContent === '监考服务未核验到本场考试的报名，请检查 Accoding 是否登录了本人已报名的账号。' && document.querySelector('#current-exam').hidden && window.examEvents.length === 0 && !document.querySelector('.open-exam').disabled", "initial rejection without a connected view").await?;
     timeout(DEADLINE, first_attempt.closed).await??;
 
     ui.eval("document.querySelector('.open-exam').click()")?;
