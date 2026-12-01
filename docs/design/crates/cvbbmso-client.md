@@ -139,3 +139,5 @@ flowchart LR
 ```
 
 考试开始和结束由 WebSocket 服务端指令驱动；本地 UI 负责展示 `ClientView`，包括当前考试、连接状态、录屏状态及错误码。一个进程同时承载一场活动考试；切换考试前必须调用 `close_exam`。
+
+Linux 客户端在管理员授权前检查必需工具和 cvbbmso-egress-recover.timer。工具缺失、恢复服务未激活、管理员授权失败分别映射为 Linux 专用失败原因；后者提示检查会话内的 polkit 认证代理。Linux 包 ABI 和桌面依赖边界见 [Linux 部署](../../deployment/linux-client.md)。

@@ -123,3 +123,37 @@ pub(super) async fn capture_source(app: &AppHandle, label: &str) -> Result<Captu
         Failure::LinuxScreenUnavailable
     })
 }
+
+/// Check tools before asking for administrator authorization.
+pub(super) async fn check_environment() -> Result<(), Failure> {
+    tokio::task::spawn_blocking(|| {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [
+            "/usr/bin/pkexec",
+            "/usr/sbin/nft",
+            "/usr/sbin/ip",
+            "/usr/bin/gsettings",
+            "/usr/bin/systemd-detect-virt",
+            "/usr/bin/systemctl",
+        ] {
+            let metadata = std::fs::metadata(path).map_err(|_| Failure::LinuxToolsUnavailable)?;
+            if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+                return Err(Failure::LinuxToolsUnavailable);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| Failure::LinuxToolsUnavailable)??;
+    let mut command = tokio::process::Command::new("/usr/bin/systemctl");
+    command
+        .args(["is-active", "cvbbmso-egress-recover.timer"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(std::time::Duration::from_secs(3), command.status()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        _ => Err(Failure::LinuxServicesUnavailable),
+    }
+}

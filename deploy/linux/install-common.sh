@@ -5,6 +5,19 @@ cv_fail() {
     exit 1
 }
 
+cv_check_abi() {
+    cv_libc=$(getconf GNU_LIBC_VERSION) || cv_fail 'Unable to identify glibc. This package requires GNU/Linux with glibc 2.39 or newer.'
+    cv_version=${cv_libc##* }
+    case "$cv_version" in *.*) ;; *) cv_fail 'Unable to parse the glibc version.' ;; esac
+    cv_major=${cv_version%%.*}
+    cv_minor=${cv_version#*.}
+    cv_minor=${cv_minor%%.*}
+    case "$cv_major:$cv_minor" in *[!0-9:]*|:*|*:) cv_fail 'Unable to parse the glibc version.' ;; esac
+    if [ "$cv_major" -lt 2 ] || { [ "$cv_major" -eq 2 ] && [ "$cv_minor" -lt 39 ]; }; then
+        cv_fail "This package requires glibc 2.39 or newer; found $cv_version."
+    fi
+}
+
 cv_prepare() {
     [ "$(id -u)" = 0 ] || cv_fail 'Run the installer as root.'
     cv_format=$1

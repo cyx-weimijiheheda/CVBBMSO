@@ -117,28 +117,46 @@ fn pac_state(url: Option<&str>) -> ProxyState {
 async fn kde_state() -> ProxyState {
     // KConfig performs XDG cascading and immutable-key handling; hand-parsing
     // ~/.config/kioslaverc would miss administrator overrides.
-    let Some(mode) = kde_setting("ProxyType", "0").await else {
-        return ProxyState::Unknown;
-    };
+    let version = std::env::var("KDE_SESSION_VERSION").ok();
+    for program in kde_programs(version.as_deref()) {
+        match read(program, &kde_arguments("ProxyType", "0")).await {
+            Ok(mode) => return kde_settings(program, &mode).await,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return ProxyState::Unknown,
+        }
+    }
+    ProxyState::Unknown
+}
+
+fn kde_programs(version: Option<&str>) -> &'static [&'static str] {
+    match version {
+        Some("5") => &["/usr/bin/kreadconfig5"],
+        Some("6") => &["/usr/bin/kreadconfig6"],
+        None | Some("") => &["/usr/bin/kreadconfig6", "/usr/bin/kreadconfig5"],
+        _ => &[],
+    }
+}
+
+async fn kde_settings(program: &str, mode: &str) -> ProxyState {
     match mode.trim() {
         "0" => ProxyState::Clear,
         "1" => {
             let mut targets = Vec::new();
             for key in ["httpProxy", "httpsProxy", "socksProxy", "ftpProxy"] {
-                let Some(target) = kde_setting(key, "").await else {
+                let Some(target) = kde_setting(program, key, "").await else {
                     return ProxyState::Unknown;
                 };
                 targets.push(target);
             }
             kde_manual(&targets)
         }
-        "2" => match kde_setting("Proxy Config Script", "").await {
+        "2" => match kde_setting(program, "Proxy Config Script", "").await {
             Some(script) if !script.trim().is_empty() => ProxyState::Configured,
             _ => ProxyState::Unknown,
         },
         "4" => {
             for key in ["httpProxy", "httpsProxy", "socksProxy", "ftpProxy"] {
-                let Some(variable) = kde_setting(key, "").await else {
+                let Some(variable) = kde_setting(program, key, "").await else {
                     return ProxyState::Unknown;
                 };
                 if !variable.trim().is_empty()
@@ -161,27 +179,37 @@ fn kde_manual(targets: &[String]) -> ProxyState {
     }
 }
 
-async fn kde_setting(key: &str, default: &str) -> Option<String> {
-    read(
-        "/usr/bin/kreadconfig6",
-        &[
-            "--file",
-            "kioslaverc",
-            "--group",
-            "Proxy Settings",
-            "--key",
-            key,
-            "--default",
-            default,
-        ],
-    )
-    .await
-    .ok()
+async fn kde_setting(program: &str, key: &str, default: &str) -> Option<String> {
+    read(program, &kde_arguments(key, default)).await.ok()
+}
+
+fn kde_arguments<'a>(key: &'a str, default: &'a str) -> [&'a str; 8] {
+    [
+        "--file",
+        "kioslaverc",
+        "--group",
+        "Proxy Settings",
+        "--key",
+        key,
+        "--default",
+        default,
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kde_uses_the_session_major_version() {
+        assert_eq!(kde_programs(Some("5")), &["/usr/bin/kreadconfig5"]);
+        assert_eq!(kde_programs(Some("6")), &["/usr/bin/kreadconfig6"]);
+        assert_eq!(
+            kde_programs(None),
+            &["/usr/bin/kreadconfig6", "/usr/bin/kreadconfig5"]
+        );
+        assert_eq!(kde_programs(Some("unknown")), &[] as &[&str]);
+    }
 
     #[test]
     fn enabled_sources_are_aggregated_conservatively() {
