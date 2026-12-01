@@ -4,7 +4,7 @@ CVBBMSO 提供 Apple Silicon 和 Intel 两种 DMG，要求 macOS 14 或更新版
 
 ## 考前启动
 
-GitHub Release 提供的 `-candidate.dmg` 包含 ad hoc 签名的 App 和 helper，未经 Apple 公证。Gatekeeper 可能阻止首次启动。部署前应在考场设备上按组织策略确认能否运行候选包。参见 [Apple 的 macOS 安全说明](https://support.apple.com/zh-cn/102445)。
+GitHub Release 提供的 DMG 包含 ad hoc 签名的 App 和 helper，未经 Apple 公证。Gatekeeper 可能阻止首次启动。部署前应在考场设备上按组织策略确认能否运行安装包。参见 [Apple 的 macOS 安全说明](https://support.apple.com/zh-cn/102445)。
 
 1. 从监考方取得适合设备架构的 DMG 和 SHA-256。用 `shasum -a 256 -c <校验文件>` 核对后，打开映像，将 `CVBBMSO.app` 拖到「应用程序」。推出映像，再从「应用程序」双击 CVBBMSO。
 2. 客户端通过设备和网络检查后会自动请求一次系统管理员授权。管理员在 macOS 提示框中授权。需要退出时先取消授权。取消或失败后，控制窗可重试，Accoding 和考试入口保持关闭。
@@ -36,6 +36,6 @@ export CVBBMSO_SERVER_ORIGIN=https://monitor.example.edu/
 ./deploy/macos-egress/verify-dmg.sh "$IMAGE" candidate
 ```
 
-`IMAGE` 为构建脚本输出的 DMG 路径。正式签名交付使用同一脚本的 `release` 模式，设置 `CVBBMSO_MACOS_TEAM_ID`、`CVBBMSO_MACOS_SIGN_IDENTITY` 和 `CVBBMSO_MACOS_NOTARY_PROFILE`。脚本用 Developer ID 依次签 helper、App 和 DMG，然后提交 Apple 公证并装订票据。密钥和公证凭据存放在发布密钥链。[Apple 分发打包文档](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
+`IMAGE` 为构建脚本输出的 DMG 路径。正式签名交付使用同一脚本的 `release` 模式，设置 `CVBBMSO_MACOS_TEAM_ID`、`CVBBMSO_MACOS_SIGN_IDENTITY` 和 `CVBBMSO_MACOS_NOTARY_PROFILE`。脚本用 Developer ID 依次签 helper、App 和 DMG，然后提交 Apple 公证并装订票据。密钥和公证凭据存放在发布密钥链。两种模式使用同一文件名，同版本同架构的后一次成功构建会覆盖前一次的产物。[Apple 分发打包文档](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
 
 构建检查会只读挂载映像，核对「应用程序」入口、App 标识、源码提交、嵌套签名、架构和最低系统版本。管理员授权、录屏权限、实际 PF 续期及异常恢复须在隔离实体 Mac 验收。
