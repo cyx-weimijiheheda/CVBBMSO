@@ -38,3 +38,5 @@ CVBBMSO_CAPTURE_DIR=/tmp/cvbbmso-record-test cargo run -p cvbbmso-recorder --exa
 以 BUAA-OJ/CVBBMSO 的 `d190452` 为基线迁移 Linux 支持，保留上游网络健康探测重试、错误提示文案、Windows EXE 安装器及 CI 更新。文案冲突采用上游内容，另加入 Linux 录屏错误。
 
 迁移后固定 Rust 1.99.1 的全工作区严格 Clippy 和 380 项测试通过，格式检查通过。Linux 改动不覆盖上游 `.github/` 内容。之前的真实桌面短录像和打包记录属于迁移前验证，不能替代新基线的完整桌面验收。
+
+迁移后 v1.0.4 的 x86_64 Release RPM、DEB、tar.gz 已实际构建，三份产物摘要验证通过，RPM 内部摘要检查通过。构建目录同时保留 v1.0.3 时，脚本仅选取当前版本，并只将当前版本的三份产物写入 candidate.json；安装和桌面流程仍待新版本实测。
