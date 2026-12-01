@@ -38,17 +38,21 @@ python3 scripts/linux/prepare-package.py "$target"
 output="$repo/target/linux-candidate/$architecture"
 mkdir -p "$output"
 for format in deb rpm; do
-    mapfile -t packages < <(find "target/$target/release/bundle/$format" -maxdepth 1 -type f -name "*.$format")
+    case "$format" in
+        deb) pattern="*_${version}_*.deb" ;;
+        rpm) pattern="*-${version}-*.rpm" ;;
+    esac
+    mapfile -t packages < <(find "target/$target/release/bundle/$format" -maxdepth 1 -type f -name "$pattern")
     [[ ${#packages[@]} = 1 ]] || { printf 'Expected one %s package.\n' "$format" >&2; exit 1; }
     cp -- "${packages[0]}" "$output/CVBBMSO-${version}-${architecture}.$format"
 done
 tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
     -C target/linux-package -czf "$output/CVBBMSO-${version}-${architecture}.tar.gz" \
     payload install.sh uninstall.sh install-common.sh README.md
-python3 - "$output" "$target" "$version" <<'PY'
+python3 - "$output" "$target" "$version" "$architecture" <<'PY'
 import hashlib, json, os, pathlib, sys
 output = pathlib.Path(sys.argv[1])
-artifacts = sorted(path for path in output.iterdir() if path.suffix in ('.rpm', '.deb') or path.name.endswith('.tar.gz'))
+artifacts = [output / f'CVBBMSO-{sys.argv[3]}-{sys.argv[4]}{suffix}' for suffix in ('.rpm', '.deb', '.tar.gz')]
 digests = {}
 for path in artifacts:
     digest = hashlib.file_digest(path.open('rb'), 'sha256').hexdigest()
