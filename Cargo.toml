@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.3"
+version = "1.0.4"
 edition = "2024"
 rust-version = "1.99.1"
 publish = false
@@ -26,18 +26,18 @@ block2 = { version = "0.6", default-features = false, features = ["std"] }
 clap = { version = "4.6.8", default-features = false }
 core-foundation = "0.10"
 csv = "1.4"
-cvbbmso-accoding = { version = "1.0.3", path = "crates/cvbbmso-accoding" }
-cvbbmso-domain = { version = "1.0.3", path = "crates/cvbbmso-domain" }
-cvbbmso-exam = { version = "1.0.3", path = "crates/cvbbmso-exam" }
-cvbbmso-network = { version = "1.0.3", path = "crates/cvbbmso-network" }
-cvbbmso-protocol = { version = "1.0.3", path = "crates/cvbbmso-protocol" }
-cvbbmso-recorder = { version = "1.0.3", path = "crates/cvbbmso-recorder" }
+cvbbmso-accoding = { version = "1.0.4", path = "crates/cvbbmso-accoding" }
+cvbbmso-domain = { version = "1.0.4", path = "crates/cvbbmso-domain" }
+cvbbmso-exam = { version = "1.0.4", path = "crates/cvbbmso-exam" }
+cvbbmso-network = { version = "1.0.4", path = "crates/cvbbmso-network" }
+cvbbmso-protocol = { version = "1.0.4", path = "crates/cvbbmso-protocol" }
+cvbbmso-recorder = { version = "1.0.4", path = "crates/cvbbmso-recorder" }
 dispatch2 = { version = "0.3", default-features = false, features = ["objc2", "std"] }
 futures-util = { version = "0.3.34", default-features = false }
 http = "1.0"
 insta = { version = "1.43", features = ["json"] }
 libc = "0.2"
-migration = { version = "1.0.3", path = "crates/cvbbmso-domain/migration", default-features = false }
+migration = { version = "1.0.4", path = "crates/cvbbmso-domain/migration", default-features = false }
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes", "CFDictionary", "CFNumber", "CFString", "objc2", "std"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGDirectDisplay", "objc2", "std"] }
